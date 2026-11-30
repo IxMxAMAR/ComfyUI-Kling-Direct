@@ -58,17 +58,36 @@ def test_auth_node_accepts_api_key_without_access_secret(monkeypatch):
     assert auth["api_key"] == "KEY"
 
 
-def test_auth_node_reads_api_key_from_env(monkeypatch):
+def test_auth_node_never_reads_environment(monkeypatch):
+    for var in ("KLING_ACCESS_KEY", "KLING_SECRET_KEY", "KLING_API_KEY"):
+        monkeypatch.setenv(var, "FROM-ENV")
+    (auth,) = kn.KlingDirect_Auth().execute()
+    assert auth == {"access_key": "", "secret_key": "", "api_key": "", "debug": False}
+    assert "FROM-ENV" not in repr(kn.KlingDirect_Auth().provide_keys())
+
+
+def test_make_client_reads_api_key_from_env(monkeypatch):
+    for var in ("KLING_ACCESS_KEY", "KLING_SECRET_KEY"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("KLING_API_KEY", "ENVKEY")
-    (auth,) = kn.KlingDirect_Auth().execute(access_key="ak", secret_key="sk")
-    assert auth["api_key"] == "ENVKEY" and auth["access_key"] == "ak"
+    assert kn._make_client({"access_key": "", "secret_key": ""}).api_key == "ENVKEY"
 
 
-def test_auth_node_without_any_key_still_raises(monkeypatch):
+def test_make_client_reads_access_and_secret_from_env(monkeypatch):
+    monkeypatch.delenv("KLING_API_KEY", raising=False)
+    monkeypatch.setenv("KLING_ACCESS_KEY", "envak")
+    monkeypatch.setenv("KLING_SECRET_KEY", "envsk")
+    c = kn._make_client({"access_key": "", "secret_key": ""})
+    assert (c.access_key, c.secret_key) == ("envak", "envsk")
+
+
+def test_make_client_without_any_key_raises(monkeypatch):
     for var in ("KLING_ACCESS_KEY", "KLING_SECRET_KEY", "KLING_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     with pytest.raises(ValueError, match="access key"):
-        kn.KlingDirect_Auth().execute()
+        kn._make_client({"access_key": "", "secret_key": ""})
+    with pytest.raises(ValueError, match="secret key"):
+        kn._make_client({"access_key": "ak", "secret_key": ""})
 
 
 def test_auth_node_api_key_input_is_last():
@@ -417,7 +436,7 @@ def test_text_to_video_defaults_unchanged():
 
 
 def test_video_durations_cover_documented_range():
-    assert kn.VIDEO_DURATIONS == [str(d) for d in range(3, 16)]
+    assert kn.VIDEO_DURATIONS == [str(d) for d in range(3, 31)]
 
 
 def test_motion_control_models_match_documented_enum():
@@ -723,6 +742,7 @@ def test_turbo_image_to_video_node(client, no_video_io):
 
 
 def test_turbo_nodes_require_api_key(client):
+    client.api_key = ""
     with pytest.raises(ValueError, match="API key"):
         kn.KlingDirect_TurboTextToVideo().generate(AUTH, "p", "720p", "16:9", 5)
     with pytest.raises(ValueError, match="API key"):

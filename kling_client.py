@@ -3,7 +3,7 @@
 v2.1.0 hardening (2026-05-17):
 - JWT secret never leaks via exception tracebacks (wrapped in KlingAPIError).
 - _strip_none now recurses into lists of dicts (Kling's image_list/video_list).
-- task_id is URL-quoted before path interpolation (no path traversal).
+- task_id is restricted to [A-Za-z0-9_-] before path interpolation.
 - poll_task uses time.monotonic() (NTP-safe) and chunked sleeps so ComfyUI
   cancellation is respected within ~1s.
 - 1106 (Task Failed) moved to permanent errors -- retrying it is pointless.
@@ -28,12 +28,31 @@ import requests
 import logging
 import os
 import io
+import re
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from typing import Optional, Dict, Any, List
-from urllib.parse import quote as _url_quote
 
 logger = logging.getLogger(__name__)
+
+# Official API gateways. Requests (and the API key) only ever go to one of these.
+KLING_REGIONS = {
+    "singapore": "https://api-singapore.klingai.com",
+    "china": "https://api-beijing.klingai.com",
+    "us": "https://api-us.klingai.com",
+}
+
+# Models served by the path-based API (/text-to-video/<model>, ...).
+KLING4_VIDEO_MODELS = ("kling-4.0", "kling-4.0-flash")
+KLING4_IMAGE_MODEL = "kling-4.0"
+
+
+def _check_base_url(base_url: str) -> str:
+    base_url = (base_url or "").rstrip("/")
+    if base_url not in KLING_REGIONS.values():
+        raise ValueError("Kling: unsupported API region")
+    return base_url
+
 
 # --- Client Cache (bounded LRU + thread-safe) ---
 _CLIENT_CACHE_MAX = 8
@@ -48,6 +67,7 @@ def get_client(access_key: str, secret_key: str, debug: bool = False,
     Thread-safe (ComfyUI may invoke nodes concurrently). LRU-bounded to prevent
     unbounded growth when a workflow cycles through many credentials.
     """
+    base_url = _check_base_url(base_url)
     cache_key = (access_key, secret_key, base_url, api_key)
     with _client_cache_lock:
         client = _client_cache.get(cache_key)
@@ -137,6 +157,13 @@ _JWT_NBF_SKEW = 60                # widened from 5s to 60s for clock-skew tolera
 _JWT_REUSE_SECONDS = 1500         # reuse cached token until 5 min before exp
 
 
+def _safe_task_id(task_id) -> str:
+    task_id = str(task_id)
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task_id):
+        raise ValueError("Kling: invalid task id")
+    return task_id
+
+
 def _strip_none(d):
     """Recursively remove keys with None values from a dict / dicts inside lists,
     so Kling's strict JSON parser doesn't reject the payload. v2.1 now recurses
@@ -187,7 +214,7 @@ class KlingClient:
         self.access_key = access_key
         self.secret_key = secret_key
         self.api_key = api_key
-        self.base_url = base_url.rstrip('/')
+        self.base_url = _check_base_url(base_url)
         self.debug = debug
         # Persistent session for connection pooling -- reuses TCP connections across polling loops
         self._session = requests.Session()
@@ -279,9 +306,9 @@ class KlingClient:
         for attempt in range(retries):
             try:
                 if method.upper() == "POST":
-                    response = self._session.post(url, headers=headers, json=clean_data, timeout=REQUEST_TIMEOUT)
+                    response = self._session.post(url, headers=headers, json=clean_data, timeout=REQUEST_TIMEOUT, allow_redirects=False)
                 else:
-                    response = self._session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+                    response = self._session.get(url, headers=headers, timeout=REQUEST_TIMEOUT, allow_redirects=False)
 
                 # Attempt to parse JSON even if status is not 200 (Kling puts errors in body)
                 try:
@@ -373,14 +400,13 @@ class KlingClient:
 
         v2.1 changes:
         - time.monotonic() (NTP-safe; was time.time()).
-        - task_id URL-encoded (path injection safe).
+        - task_id restricted to letters, digits, '_' and '-'.
         - Extended backoff: 15s after 2min, 30s after 5min.
         - Random jitter prevents thundering herds.
         - Chunked sleep with ComfyUI interrupt check every ~1s -- workflow
           cancellation propagates within 1s instead of waiting full interval.
         """
-        # K-FIX v2.1: URL-encode untrusted task_id to prevent path injection.
-        safe_task_id = _url_quote(str(task_id), safe="")
+        safe_task_id = _safe_task_id(task_id)
         start_time = time.monotonic()
         poll_count = 0
         print(f"[KLING] Starting status polling for task {task_id} (Timeout: {timeout}s)...")
@@ -677,7 +703,7 @@ class KlingClient:
 
     def get_task_status(self, endpoint: str, task_id: str) -> Dict[str, Any]:
         """One-shot task status check (no polling). Used by Task Status node."""
-        safe_task_id = _url_quote(str(task_id), safe="")
+        safe_task_id = _safe_task_id(task_id)
         if endpoint == TASKS_ENDPOINT:
             return {"data": self._fetch_task(endpoint, safe_task_id)}
         return self._request("GET", f"{endpoint}/{safe_task_id}")
@@ -699,6 +725,33 @@ class KlingClient:
             contents.insert(0, {"type": "prompt", "text": prompt})
         data = {"contents": contents, "settings": {"resolution": resolution, "duration": duration}}
         return self._create_task("/image-to-video/kling-3.0-turbo", data)
+
+    @staticmethod
+    def _kling4_model(model_name: str, models=KLING4_VIDEO_MODELS) -> str:
+        if model_name not in models:
+            raise ValueError(f"Kling: unsupported model {model_name!r}")
+        return model_name
+
+    def kling4_text_to_video(self, model_name: str, prompt: str, resolution: str, aspect_ratio: str, duration: int) -> str:
+        data = {"prompt": prompt, "settings": {"resolution": resolution, "aspect_ratio": aspect_ratio, "duration": int(duration)}}
+        return self._create_task(f"/text-to-video/{self._kling4_model(model_name)}", data)
+
+    def kling4_image_to_video(self, model_name: str, image_b64: str, prompt: str, resolution: str, duration: int, image_tail_b64: Optional[str] = None) -> str:
+        contents = [{"type": "first_frame", "url": image_b64}]
+        if prompt:
+            contents.insert(0, {"type": "prompt", "text": prompt})
+        if image_tail_b64:
+            contents.append({"type": "last_frame", "url": image_tail_b64})
+        data = {"contents": contents, "settings": {"resolution": resolution, "duration": int(duration)}}
+        return self._create_task(f"/image-to-video/{self._kling4_model(model_name)}", data)
+
+    def kling4_omni_video(self, model_name: str, contents: List[Dict[str, Any]], resolution: str, aspect_ratio: str, duration: int, audio: Optional[str] = None) -> str:
+        data = {"contents": contents, "settings": {"resolution": resolution, "aspect_ratio": aspect_ratio, "duration": int(duration), "audio": audio}}
+        return self._create_task(f"/omni-video/{self._kling4_model(model_name)}", data)
+
+    def kling4_image(self, contents: List[Dict[str, Any]], resolution: str, aspect_ratio: str, n: int = 1) -> str:
+        data = {"contents": contents, "settings": {"resolution": resolution, "aspect_ratio": aspect_ratio, "n": n}}
+        return self._create_task(f"/image-generation/{KLING4_IMAGE_MODEL}", data)
 
     def upload_asset(self, file_path: str = None, b64_data: str = None, asset_type: str = "audio") -> Dict[str, Any]:
         """Uploads a local file or base64 data to Kling materials.
@@ -735,7 +788,7 @@ class KlingClient:
                 print(f"[KLING DEBUG] asset_type: {asset_type}")
 
             try:
-                response = self._session.post(url, headers=headers, files=multipart_data, timeout=UPLOAD_TIMEOUT)
+                response = self._session.post(url, headers=headers, files=multipart_data, timeout=UPLOAD_TIMEOUT, allow_redirects=False)
             except requests.exceptions.RequestException as e:
                 # SECURITY: scrub the underlying exception so the Authorization
                 # header in e.request never appears in tracebacks.

@@ -44,20 +44,29 @@ def test_poll_task_raises_on_fail():
     assert "OOM" in str(ei.value)
 
 
-def test_poll_task_url_encodes_task_id():
-    """K-FIX SECURITY: task_id is URL-quoted to prevent path traversal."""
+@pytest.mark.parametrize("task_id", ["../../malicious", "..", "a/b", "a?x=1", "a b", ""])
+def test_poll_task_rejects_unsafe_task_id(task_id):
     c = KlingClient("ak", "sk")
-    captured = {}
+    with patch.object(c, "_request") as req, pytest.raises(ValueError, match="task id"):
+        c.poll_task("/v1/videos/text2video", task_id, timeout=10)
+    req.assert_not_called()
 
-    def fake_request(method, path, *a, **kw):
-        captured["path"] = path
-        return {"data": {"task_status": "succeed", "task_result": {"videos": [{"url": "x"}]}}}
 
-    with patch.object(c, "_request", side_effect=fake_request), patch("time.sleep"):
-        c.poll_task("/v1/videos/text2video", "../../malicious", timeout=10)
-    # The "../" must be percent-encoded.
-    assert "%2F" in captured["path"] or "%2E" in captured["path"]
-    assert "../" not in captured["path"]
+def test_get_task_status_rejects_unsafe_task_id():
+    c = KlingClient("ak", "sk")
+    with patch.object(c, "_request") as req, pytest.raises(ValueError, match="task id"):
+        c.get_task_status("/v1/videos/text2video", "../x")
+    req.assert_not_called()
+
+
+def test_requests_do_not_follow_redirects():
+    c = KlingClient("ak", "sk", api_key="K")
+    ok = MagicMock(status_code=200, headers={})
+    ok.json.return_value = {"code": 0, "data": {}}
+    with patch.object(c._session, "post", return_value=ok) as post, patch.object(c._session, "get", return_value=ok) as get:
+        c._request("POST", "/v1/videos/text2video", {"prompt": "x"})
+        c._request("GET", "/tasks?task_ids=a")
+    assert post.call_args.kwargs["allow_redirects"] is False and get.call_args.kwargs["allow_redirects"] is False
 
 
 def test_poll_task_times_out():
