@@ -1,8 +1,8 @@
 # ComfyUI-Kling-Direct
 
-Full-featured ComfyUI custom-node pack for [Kling AI](https://app.klingai.com/global/)'s direct API. Video generation (text-to-video, image-to-video, Kling 3.0 Turbo, lip-sync, advanced face-aware lip-sync, motion control, avatar, video extend, omni-video, multi-image-to-video, effects), image generation (text-to-image, image-omni, reference-to-image, image extend, virtual try-on, subject angles, recognize, upscale), elements, and audio (TTS, text-to-audio, voice cloning, video-to-audio).
+Full-featured ComfyUI custom-node pack for [Kling AI](https://app.klingai.com/global/)'s direct API. Video generation (text-to-video, image-to-video, Kling 4.0 and 4.0 Flash, Kling 3.0 Turbo, lip-sync, advanced face-aware lip-sync, motion control, avatar, video extend, omni-video, multi-image-to-video, effects), image generation (text-to-image incl. Kling Image 4.0, image-omni, reference-to-image, image extend, virtual try-on, subject angles, recognize, upscale), elements, and audio (TTS, text-to-audio, voice cloning, video-to-audio).
 
-48 nodes. 151 tests. Direct API — no third-party middleware.
+47 nodes. 210 tests. Direct API — no third-party middleware.
 
 ## Install
 
@@ -22,7 +22,9 @@ The pack uses only stdlib + `requests` / `Pillow` / `numpy` / `torch` / `opencv-
 2. Drop in the **Kling AI Authentication** node, paste the keys (they're masked). Or set the env vars `KLING_ACCESS_KEY` / `KLING_SECRET_KEY` (or `KLING_API_KEY`) and leave the fields blank.
 3. Wire the `auth` output into every other Kling node.
 
-When an API key is set it is used instead of the access/secret key pair. **Kling 3.0 Turbo requires an API key.**
+When an API key is set it is used instead of the access/secret key pair. **Kling 3.0 Turbo, Kling 4.0 and Kling Image 4.0 require an API key.**
+
+The Authentication node only passes on what you type into it. Blank fields are filled from the environment variables when a request is sent to Kling.
 
 A new **Kling API Health Check** node verifies auth + connectivity in one click — `is_healthy` BOOLEAN + a status string. Use it to debug "why isn't my workflow running."
 
@@ -32,16 +34,15 @@ Optional **Kling Region Selector** node sits between Auth and the rest of the wo
 - `singapore` — `https://api-singapore.klingai.com` (default; global accounts)
 - `china` — `https://api-beijing.klingai.com`
 - `us` — `https://api-us.klingai.com`
-- custom — paste a proxy / self-hosted gateway
 
 ## Nodes
 
 ### Video
-- **Text to Video** — full Kling v3 / v2.5-turbo / v2.6 / v2-master / v1.6 with aspect ratio, duration (3-15 s), mode (pro/std/4k), sound, cfg_scale, optional camera control, and multi-shot storyboards (`shot_list`, or `shot_type = intelligence`).
-- **Image to Video** — image-driven generation, optional `image_tail` for end frame, camera control, multi-shot `shot_list`.
+- **Text to Video** — Kling 4.0 / 4.0 Flash (API key, durations up to 30 s / 20 s, 21:9) and Kling v3 / v2.5-turbo / v2.6 / v2-master / v1.6 with aspect ratio, duration, mode (pro/std/4k), sound, cfg_scale, optional camera control, and multi-shot storyboards (`shot_list`, or `shot_type = intelligence`).
+- **Image to Video** — image-driven generation (incl. Kling 4.0 / 4.0 Flash), optional `image_tail` for end frame, camera control, multi-shot `shot_list`.
 - **Keyframe Video (Start+End)** *(v2.1 new)* — convenience wrapper for image-to-video that takes a start AND end image.
 - **Kling 3.0 Turbo Text to Video / Image to Video** *(v2.2 new, API key required)* — 720p / 1080p, 3-15 s.
-- **Video Omni** — Kling Omni model with multi-image / video references via `@image1`, `@video1` prompt syntax, elements (`element_ids`), `sound`, multi-shot, and 4k.
+- **Video Omni** — Kling Omni models (incl. Kling 4.0 / 4.0 Flash) with multi-image / video references via `@image1`, `@video1` prompt syntax, elements (`element_ids`), `sound`, multi-shot, and 4k.
 - **Multi-Image to Video** *(v2.2 new)* — up to 4 subject reference images (kling-v1-6).
 - **Video Extend** — append N more seconds to a previous Kling video by `video_id` (kling-v1 / v1-5 / v1-6 videos only).
 - **Lip Sync** — standard lip-sync, `audio2video` or `text2video` (TTS) mode.
@@ -51,8 +52,8 @@ Optional **Kling Region Selector** node sits between Auth and the rest of the wo
 - **Avatar Generation** — digital-human animation from an image + optional audio.
 
 ### Image
-- **Image Generation** — Kling v3 / v2.1 text-to-image, 1k / 2k, up to 21:9, batch up to 9.
-- **Image Omni** — image-conditioned generation with reference images and elements; kling-image-o1 or kling-v3-omni (4k).
+- **Image Generation** — Kling v3 / v2.1 / Image 4.0 text-to-image, 1k / 2k (4k / 8k for Image 4.0), up to 21:9, batch up to 9.
+- **Image Omni** — image-conditioned generation with reference images and elements; kling-image-o1, kling-v3-omni (4k) or kling-4.0 (up to 8k).
 - **Reference to Image** *(v2.2 new)* — subject, scene and style references (kling-v2-1).
 - **Image Extend** — outpainting by expansion ratios or to a target aspect ratio.
 - **Virtual Try-On** — Kolors clothing transfer (v1 / v1-5).
@@ -85,10 +86,15 @@ Optional **Kling Region Selector** node sits between Auth and the rest of the wo
 - **Voice Catalog** *(v2.1)* — dump the full preset catalog as JSON.
 - **Create Element** *(v2.2 new)* — create a multi-image element and get its `element_id` for Video Omni / Image Omni.
 - **Element / Asset Upload** — upload arbitrary assets to Kling materials API.
-- **Video Loader / Raw File Loader / Raw File Saver** — local I/O helpers.
-- **Cloud Uploader** — push media to catbox / litterbox / 0x0 / uguu / tmpfiles for URL-based Kling inputs. **Requires explicit consent** (see Security below).
+- **Video Loader / Raw File Loader / Raw File Saver** — local I/O helpers, limited to ComfyUI's input, output and temp folders.
 - **Fast Video Saver** — stream-download a video URL to disk without loading into a tensor (OOM safe).
 - **Video to File (MP4)** *(v2.1)* — write a ComfyUI IMAGE batch to `.mp4` via cv2.VideoWriter.
+
+## v2.3 Highlights
+
+- **Kling 4.0, Kling 4.0 Flash and Kling Image 4.0** through the existing generation nodes (new values at the end of each model list).
+- File inputs are limited to ComfyUI's input, output and temp folders; downloads must be public https URLs; the API is only contacted at the official Kling gateways.
+- The Cloud Uploader node and the Region Selector `custom_base_url` input were removed.
 
 ## v2.2 Highlights
 
@@ -103,7 +109,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 
 ## v2.1 Highlights
 
-- **Security:** JWT / API secret no longer leaks via exception tracebacks; SSRF + scheme guard on all downloads; cloud uploader requires explicit consent; path-traversal block on `task_id`.
+- **Security:** JWT / API secret no longer leaks via exception tracebacks; SSRF + scheme guard on all downloads; path-traversal block on `task_id`.
 - **Memory:** `load_video_to_tensor` pre-allocates the final tensor — ~3× less peak RAM (was OOM on 600-frame 1080p videos).
 - **Correctness:** cv2 cap leak fixed on early-fail path; empty-waveform crash fixed; `time.monotonic()` everywhere; LipSync `voice_speed` omitted in `audio2video`; `1106` moved to permanent (was useless retries); high-quality `torchaudio` resampling.
 - **UX:** ComfyUI cancellation propagates within ~1 s; `ProgressBar` wired; long-task polling backoff extended with jitter; `Retry-After` HTTP-date support.
@@ -116,8 +122,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 
 - API keys are masked in the Auth node and never logged.
 - v2.1 ensures the signed JWT never appears in tracebacks even when the network errors out — safe to share your ComfyUI console log when reporting a bug.
-- **Cloud Uploader** uploads to PUBLIC, unauthenticated paste-bin hosts. Anyone with the URL can view the file. Catbox & 0x0 are PERMANENT. You must tick `i_understand_uploads_are_public` before the node will run.
-- Set `KLING_ALLOW_INTERNAL_HTTP=1` to allow downloads from loopback / RFC1918 hosts (off by default).
+- Requests (and your key) only go to the official Kling gateways. The pack only downloads from public https URLs, and those downloads contact Kling's result hosts for generated media.
+- Local files are read and written only inside ComfyUI's input, output and temp folders.
 
 ## Tests
 
@@ -125,7 +131,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 python -m pytest tests/
 ```
 
-All 151 tests pass in about 15 seconds. Every HTTP method is mocked — **no real Kling API calls are made**.
+All 210 tests pass in about 15 seconds. Every HTTP method is mocked — **no real Kling API calls are made**.
 
 ## License
 

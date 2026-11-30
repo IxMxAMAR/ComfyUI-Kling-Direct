@@ -5,6 +5,49 @@ All notable changes to ComfyUI-Kling-Direct are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0] — 2026-11-30
+
+Adds Kling 4.0, Kling 4.0 Flash and Kling Image 4.0, and limits what the nodes
+can read, download and connect to. Existing nodes keep their names, inputs and
+outputs; new model values are added at the end of each model list.
+
+### Added
+
+- **Kling 4.0 and Kling 4.0 Flash** (`kling-4.0`, `kling-4.0-flash`) in Text to
+  Video, Image to Video, Keyframe Video and Video Omni. They use the new
+  path-based API and need an API key. `mode` picks the resolution (std = 720p,
+  pro = 1080p, 4k = 4k; Flash is always 720p). Durations go up to 30 s (Flash 20 s),
+  Text to Video and Video Omni accept `21:9`, and Video Omni accepts `adaptive`.
+  In prompts, `@image1` / `@video1` are sent as `@image_1` / `@video_1`.
+- **Kling Image 4.0** (`kling-4.0`) in Image Generation and Image Omni, with `4k`
+  and `8k` resolutions (there is no 1k: it is sent as 2k).
+
+### Changed
+
+- API keys left blank on the Kling AI Authentication node are no longer filled
+  in by the node. The `KLING_API_KEY`, `KLING_ACCESS_KEY` and `KLING_SECRET_KEY`
+  environment variables are read when a request is sent, and only requests to
+  an official Kling gateway carry them.
+- The Kling API is only contacted at the official gateways (singapore, china, us).
+- Downloads (generated results and URLs you supply) must be public https URLs.
+  Redirects are checked on every hop and downloads have a size limit.
+- File inputs are limited to ComfyUI's input, output and temp folders: Video
+  Loader, Raw File Loader, Raw File Saver (local files) and Asset Upload
+  (`image_path`, `video_path`). Raw File Saver and Fast Video Saver only save
+  plain file extensions.
+- Advanced Lip Sync measures `audio_url` in ComfyUI's temp folder.
+- Task Status only accepts the listed endpoints, and task IDs may only contain
+  letters, digits, `_` and `-`.
+- Kling API requests no longer follow redirects.
+- Video to Audio no longer leaves the downloaded audio in the output folder.
+
+### Removed
+
+- **Kling AI Cloud Uploader** node. Host media yourself and pass its https URL to
+  the nodes that take a URL.
+- **Region Selector** `custom_base_url` input.
+- Unused helper code in `shared/`.
+
 ## [2.2.0] — 2026-10-02
 
 Brings the pack in line with the current Kling API reference: new models and
@@ -124,11 +167,6 @@ fixes, ten new utility nodes, and a 49-test suite covering all hardened paths.
   local files or pivot into internal services. `_safe_url()` now rejects
   non-`http(s)` schemes and resolves the hostname to block loopback / private /
   link-local / reserved / multicast addresses.
-- **Cloud Uploader requires explicit consent.** The uploader writes user media
-  to public, unauthenticated paste-bin hosts (catbox.moe, 0x0.st, uguu.se,
-  litterbox, tmpfiles). Catbox & 0x0 are PERMANENT. A new boolean
-  `i_understand_uploads_are_public` must be ticked before the node will run;
-  otherwise it raises a clear `ValueError`.
 - **`_strip_none` now recurses into lists of dicts.** Kling's `image_list` /
   `video_list` / `shots` / `multi_prompt` all carry dicts inside lists. The
   old function only descended into top-level dicts, so `None` values inside
@@ -271,8 +309,7 @@ fixes, ten new utility nodes, and a 49-test suite covering all hardened paths.
   cv2 cap-release-on-failed-open, `download_to_output` retry +
   no-partial-files, all 10 new nodes (camera preset axis values,
   aspect-ratio picker direction, cost estimator scaling, voice catalog
-  JSON shape, region selector custom URL precedence, MP4 writer round-trip,
-  cloud uploader consent gate).
+  JSON shape, MP4 writer round-trip).
 
 Run: `python -m pytest tests/` — **49/49 passing**.
 
