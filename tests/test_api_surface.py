@@ -417,7 +417,7 @@ def test_china_region_uses_beijing_gateway():
     (kn.KlingDirect_TextToVideo, ["camera_control", "shot_list"]),
     (kn.KlingDirect_ImageToVideo, ["image_tail", "camera_control", "shot_list"]),
     (kn.KlingDirect_VideoOmni, ["image_1", "image_2", "video_url", "sound", "element_ids", "shot_list", "video_refer_type", "keep_original_sound"]),
-    (kn.KlingDirect_AdvancedLipSync, ["sound_start_time", "sound_end_time", "sound_insert_time"]),
+    (kn.KlingDirect_AdvancedLipSync, ["sound_start_time", "sound_end_time", "sound_insert_time", "audio"]),
     (kn.KlingDirect_ImageOmni, ["model_name", "element_ids"]),
     (kn.KlingDirect_ImageExtend, ["image", "up_expansion_ratio", "down_expansion_ratio", "left_expansion_ratio", "right_expansion_ratio"]),
     (kn.KlingDirect_VideoToAudio, ["sound_effect_prompt", "bgm_prompt", "asmr_mode"]),
@@ -584,6 +584,27 @@ def test_advanced_lip_sync_node_uses_explicit_times_and_caps_volume(client, no_v
                                               sound_start_time=200, sound_end_time=4000, sound_insert_time=300)
     args, kwargs = client.advanced_lip_sync.call_args
     assert args[3:6] == (200, 4000, 300) and kwargs["volume"] == 2.0
+
+
+def test_advanced_lip_sync_node_sends_connected_audio_inline(client, no_video_io):
+    client.identify_face.return_value = {"session_id": "s", "face_data": [{"face_id": "f", "start_time": 0}]}
+    client.advanced_lip_sync.return_value = "t"
+    client.poll_task.return_value = VIDEO_RES
+    clip = {"waveform": torch.zeros((1, 1, 16000 * 4)), "sample_rate": 16000}
+    with patch.object(kn, "download_to_output", return_value=("/tmp/v.mp4", "v.mp4")) as dl:
+        kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "", audio=clip)
+    args, _ = client.advanced_lip_sync.call_args
+    assert args[2] == kn.audio_to_base64_string(clip) and args[4] == 4000
+    assert all(c.kwargs.get("ext") != "mp3" for c in dl.call_args_list)  # only the result video is downloaded
+
+
+def test_advanced_lip_sync_node_short_inline_audio_uses_looped_length(client, no_video_io):
+    client.identify_face.return_value = {"session_id": "s", "face_data": [{"face_id": "f", "start_time": 0}]}
+    client.advanced_lip_sync.return_value = "t"
+    client.poll_task.return_value = VIDEO_RES
+    clip = {"waveform": torch.zeros((1, 1, 16000)), "sample_rate": 16000}
+    kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "", audio=clip)
+    assert client.advanced_lip_sync.call_args.args[4] == 2000
 
 
 def test_advanced_lip_sync_node_rejects_unmeasurable_audio(client, tmp_path):

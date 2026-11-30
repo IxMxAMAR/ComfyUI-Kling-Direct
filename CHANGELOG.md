@@ -21,6 +21,9 @@ outputs; new model values are added at the end of each model list.
   In prompts, `@image1` / `@video1` are sent as `@image_1` / `@video_1`.
 - **Kling Image 4.0** (`kling-4.0`) in Image Generation and Image Omni, with `4k`
   and `8k` resolutions (there is no 1k: it is sent as 2k).
+- **Advanced Lip Sync `audio` input** (optional, last): connect an AUDIO from the
+  workflow, such as TTS, and it is sent with the request, so it needs no public
+  URL. `audio_url` still works when nothing is connected.
 
 ### Changed
 

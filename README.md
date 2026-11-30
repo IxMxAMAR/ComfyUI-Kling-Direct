@@ -47,7 +47,7 @@ Optional **Kling Region Selector** node sits between Auth and the rest of the wo
 - **Video Extend** — append N more seconds to a previous Kling video by `video_id` (kling-v1 / v1-5 / v1-6 videos only).
 - **Lip Sync** — standard lip-sync, `audio2video` or `text2video` (TTS) mode.
 - **Lip Sync (URLs)** *(v2.1 new)* — convenience wrapper for the URL-only case.
-- **Advanced Lip Sync** — face-aware lip-sync with explicit face_index + volume.
+- **Advanced Lip Sync** — face-aware lip-sync with explicit face_index + volume. Connect an AUDIO (e.g. TTS) to send it inline instead of an `audio_url`; the video still needs a public URL.
 - **Motion Control** — apply motion from a reference video to a still image.
 - **Avatar Generation** — digital-human animation from an image + optional audio.
 

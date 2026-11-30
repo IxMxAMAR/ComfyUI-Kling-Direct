@@ -1193,13 +1193,14 @@ class KlingDirect_AdvancedLipSync(AlwaysExecuteMixin):
             "sound_start_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "Start of the audio crop in ms."}),
             "sound_end_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "End of the audio crop in ms. 0 = the full audio length (measured by downloading the audio, which must be a public https URL)."}),
             "sound_insert_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "Where in the video (ms) the audio is inserted. 0 = when the selected face first appears."}),
+            "audio": ("AUDIO", {"tooltip": "Audio to sync, sent with the request instead of audio_url (2-60 s). Use this for audio made in the workflow, e.g. TTS."}),
         }}
     RETURN_TYPES = ("IMAGE", "STRING", "AUDIO", "STRING", "STRING")
     RETURN_NAMES = ("video", "video_file", "audio", "url", "task_id")
     FUNCTION = "generate"
     CATEGORY = "Kling AI/Video"
 
-    def generate(self, auth, video_url, audio_url, face_index=0, volume=10, sound_start_time=0, sound_end_time=0, sound_insert_time=0):
+    def generate(self, auth, video_url, audio_url, face_index=0, volume=10, sound_start_time=0, sound_end_time=0, sound_insert_time=0, audio=None):
         client = _make_client(auth)
 
         print("[KLING] Identifying face in video...")
@@ -1218,18 +1219,27 @@ class KlingDirect_AdvancedLipSync(AlwaysExecuteMixin):
             raise Exception(f"Kling face at index {idx} has no face_id. Face data: {faces[idx]}")
         print(f"[KLING] Selected face ID: {face_id} from {len(faces)} detected face(s).")
 
+        if audio is not None:
+            sound_file = audio_to_base64_string(audio)
+            clip = audio
+        else:
+            sound_file = audio_url
+            clip = None
         if not sound_end_time:
-            path, _ = download_to_output(audio_url, ext="mp3", directory=folder_paths.get_temp_directory())
-            try:
-                clip = load_audio_to_tensor(path)
-            finally:
-                os.remove(path)
+            if clip is None:
+                path, _ = download_to_output(audio_url, ext="mp3", directory=folder_paths.get_temp_directory())
+                try:
+                    clip = load_audio_to_tensor(path)
+                finally:
+                    os.remove(path)
             sound_end_time = int(clip["waveform"].shape[-1] / clip["sample_rate"] * 1000)
+            if audio is not None:  # audio_to_base64_string loops short clips and trims long ones
+                sound_end_time = int(min(max(sound_end_time, MIN_AUDIO_DURATION * 1000), MAX_AUDIO_DURATION * 1000))
             if sound_end_time < 2000:
                 raise ValueError("Kling Advanced Lip Sync could not measure the audio length. Set sound_end_time (ms).")
         sound_insert_time = sound_insert_time or faces[idx].get("start_time", 0)
 
-        task_id = client.advanced_lip_sync(session_id, face_id, audio_url, sound_start_time, sound_end_time, sound_insert_time, volume=min(volume / 10.0, 2.0))
+        task_id = client.advanced_lip_sync(session_id, face_id, sound_file, sound_start_time, sound_end_time, sound_insert_time, volume=min(volume / 10.0, 2.0))
         res = client.poll_task("/v1/videos/advanced-lip-sync", task_id)
         url = _extract_video_url(res)
         path, name = download_to_output(url)
