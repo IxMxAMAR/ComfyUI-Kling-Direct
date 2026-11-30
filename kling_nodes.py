@@ -258,14 +258,21 @@ def _make_client(auth: dict) -> KlingClient:
 
 def _contained_path(path: str) -> str:
     """Resolve path and require it to be inside ComfyUI's input, output or temp folder."""
-    real = os.path.realpath(path)
-    for root in (folder_paths.get_input_directory(), folder_paths.get_output_directory(), folder_paths.get_temp_directory()):
-        root = os.path.realpath(root)
-        try:
-            if os.path.commonpath([real, root]) == root:
-                return real
-        except ValueError:
-            continue
+    roots = (folder_paths.get_input_directory(), folder_paths.get_output_directory(), folder_paths.get_temp_directory())
+
+    def inside(candidate, bases):
+        for base in bases:
+            try:
+                if os.path.commonpath([candidate, base]) == base:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    if inside(os.path.abspath(path), [os.path.abspath(r) for r in roots]):
+        real = os.path.realpath(path)
+        if inside(real, [os.path.realpath(r) for r in roots]):
+            return real
     raise ValueError("Kling: path must be inside ComfyUI's input, output or temp folder")
 
 

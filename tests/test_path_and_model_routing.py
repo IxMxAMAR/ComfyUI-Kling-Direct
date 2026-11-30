@@ -75,6 +75,13 @@ def test_contained_path_rejects_sibling_with_same_prefix(folders, tmp_path):
         kn._contained_path(str(sibling / "a.mp4"))
 
 
+def test_contained_path_rejects_foreign_path_without_touching_filesystem(folders):
+    with patch.object(kn.os.path, "realpath", side_effect=AssertionError("filesystem access")):
+        for foreign in (r"\\attacker-host\share\x.png", "//attacker-host/share/x.png", r"Z:\other\x.png"):
+            with pytest.raises(ValueError, match="input, output or temp"):
+                kn._contained_path(foreign)
+
+
 # --------------------------------------------------------------------------
 # File nodes
 # --------------------------------------------------------------------------
