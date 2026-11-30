@@ -57,6 +57,11 @@
           "name": "auth",
           "type": "KLING_AUTH",
           "link": 1
+        },
+        {
+          "name": "audio",
+          "type": "AUDIO",
+          "link": null
         }
       ],
       "outputs": [

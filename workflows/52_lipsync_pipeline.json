@@ -1,6 +1,6 @@
 {
-  "last_node_id": 7,
-  "last_link_id": 6,
+  "last_node_id": 4,
+  "last_link_id": 3,
   "nodes": [
     {
       "id": 1,
@@ -40,14 +40,14 @@
     },
     {
       "id": 2,
-      "type": "KlingDirect_VideoLoader",
+      "type": "LoadAudio",
       "pos": [
         460,
         60
       ],
       "size": [
         320,
-        128
+        88
       ],
       "flags": {},
       "order": 2,
@@ -55,103 +55,10 @@
       "inputs": [],
       "outputs": [
         {
-          "name": "video",
-          "type": "IMAGE",
-          "links": [
-            2
-          ],
-          "slot_index": 0
-        },
-        {
-          "name": "video_path",
-          "type": "STRING",
-          "links": [],
-          "slot_index": 1
-        },
-        {
-          "name": "audio",
-          "type": "AUDIO",
-          "links": [],
-          "slot_index": 2
-        }
-      ],
-      "properties": {
-        "recipe_id": "vid_loader",
-        "Node name for S&R": "KlingDirect_VideoLoader"
-      },
-      "widgets_values": [
-        "robot_unitree.mp4"
-      ]
-    },
-    {
-      "id": 3,
-      "type": "KlingDirect_CloudUploader",
-      "pos": [
-        860,
-        60
-      ],
-      "size": [
-        320,
-        204
-      ],
-      "flags": {},
-      "order": 3,
-      "mode": 0,
-      "inputs": [
-        {
-          "name": "audio",
-          "type": "AUDIO",
-          "link": null
-        },
-        {
-          "name": "image",
-          "type": "IMAGE",
-          "link": 2
-        }
-      ],
-      "outputs": [
-        {
-          "name": "url",
-          "type": "STRING",
-          "links": [
-            3
-          ],
-          "slot_index": 0
-        }
-      ],
-      "properties": {
-        "recipe_id": "vid_uploader",
-        "Node name for S&R": "KlingDirect_CloudUploader"
-      },
-      "widgets_values": [
-        "tmpfiles",
-        true,
-        "",
-        true,
-        "wav"
-      ]
-    },
-    {
-      "id": 4,
-      "type": "LoadAudio",
-      "pos": [
-        460,
-        452
-      ],
-      "size": [
-        320,
-        88
-      ],
-      "flags": {},
-      "order": 4,
-      "mode": 0,
-      "inputs": [],
-      "outputs": [
-        {
           "name": "AUDIO",
           "type": "AUDIO",
           "links": [
-            4
+            2
           ],
           "slot_index": 0
         }
@@ -165,66 +72,18 @@
       ]
     },
     {
-      "id": 5,
-      "type": "KlingDirect_CloudUploader",
-      "pos": [
-        860,
-        528
-      ],
-      "size": [
-        320,
-        204
-      ],
-      "flags": {},
-      "order": 5,
-      "mode": 0,
-      "inputs": [
-        {
-          "name": "audio",
-          "type": "AUDIO",
-          "link": 4
-        },
-        {
-          "name": "image",
-          "type": "IMAGE",
-          "link": null
-        }
-      ],
-      "outputs": [
-        {
-          "name": "url",
-          "type": "STRING",
-          "links": [
-            5
-          ],
-          "slot_index": 0
-        }
-      ],
-      "properties": {
-        "recipe_id": "audio_uploader",
-        "Node name for S&R": "KlingDirect_CloudUploader"
-      },
-      "widgets_values": [
-        "tmpfiles",
-        true,
-        "",
-        true,
-        "wav"
-      ]
-    },
-    {
-      "id": 6,
+      "id": 3,
       "type": "KlingDirect_AdvancedLipSync",
       "pos": [
-        1260,
-        230
+        860,
+        60
       ],
       "size": [
         320,
         312
       ],
       "flags": {},
-      "order": 6,
+      "order": 3,
       "mode": 0,
       "inputs": [
         {
@@ -233,20 +92,9 @@
           "link": 1
         },
         {
-          "name": "video_url",
-          "type": "STRING",
-          "link": 3,
-          "widget": {
-            "name": "video_url"
-          }
-        },
-        {
-          "name": "audio_url",
-          "type": "STRING",
-          "link": 5,
-          "widget": {
-            "name": "audio_url"
-          }
+          "name": "audio",
+          "type": "AUDIO",
+          "link": 2
         }
       ],
       "outputs": [
@@ -272,7 +120,7 @@
           "name": "url",
           "type": "STRING",
           "links": [
-            6
+            3
           ],
           "slot_index": 3
         },
@@ -288,7 +136,7 @@
         "Node name for S&R": "KlingDirect_AdvancedLipSync"
       },
       "widgets_values": [
-        "",
+        "https://example.com/your-video.mp4",
         "",
         0,
         100,
@@ -298,24 +146,24 @@
       ]
     },
     {
-      "id": 7,
+      "id": 4,
       "type": "KlingDirect_FastVideoSaver",
       "pos": [
-        1660,
-        230
+        1260,
+        60
       ],
       "size": [
         320,
         132
       ],
       "flags": {},
-      "order": 7,
+      "order": 4,
       "mode": 0,
       "inputs": [
         {
           "name": "url",
           "type": "STRING",
-          "link": 6,
+          "link": 3,
           "widget": {
             "name": "url"
           }
@@ -350,7 +198,7 @@
       1,
       1,
       0,
-      6,
+      3,
       0,
       "KLING_AUTH"
     ],
@@ -360,37 +208,13 @@
       0,
       3,
       1,
-      "IMAGE"
-    ],
-    [
-      3,
-      3,
-      0,
-      6,
-      1,
-      "STRING"
-    ],
-    [
-      4,
-      4,
-      0,
-      5,
-      0,
       "AUDIO"
     ],
     [
-      5,
-      5,
-      0,
-      6,
-      2,
-      "STRING"
-    ],
-    [
-      6,
-      6,
       3,
-      7,
+      3,
+      3,
+      4,
       0,
       "STRING"
     ]
@@ -409,24 +233,12 @@
       "locked": false
     },
     {
-      "title": "Video In",
-      "bounding": [
-        435,
-        -9,
-        770,
-        298
-      ],
-      "color": "#3F789E",
-      "font_size": 24,
-      "locked": false
-    },
-    {
       "title": "Audio In",
       "bounding": [
         435,
-        383,
-        770,
-        374
+        -9,
+        370,
+        182
       ],
       "color": "#3F789E",
       "font_size": 24,
@@ -435,8 +247,8 @@
     {
       "title": "Lipsync",
       "bounding": [
-        1235,
-        161,
+        835,
+        -9,
         370,
         406
       ],
@@ -447,8 +259,8 @@
     {
       "title": "Output",
       "bounding": [
-        1635,
-        161,
+        1235,
+        -9,
         370,
         226
       ],
@@ -466,7 +278,7 @@
         0
       ]
     },
-    "description": "Load a source video and audio file, upload both to Kling cloud, then apply AdvancedLipSync to synchronise the speaker's lips with the new audio track.",
+    "description": "Point AdvancedLipSync at a hosted video (public URL) and connect an audio file to synchronise the speaker's lips with the new audio track.",
     "title": "Kling \u2014 Advanced Lipsync Pipeline",
     "tier": 2,
     "pack": "ComfyUI-Kling-Direct"

@@ -47,7 +47,7 @@
       ],
       "size": [
         320,
-        112
+        88
       ],
       "flags": {},
       "order": 2,
@@ -74,8 +74,7 @@
         "Node name for S&R": "KlingDirect_RegionSelector"
       },
       "widgets_values": [
-        "singapore",
-        ""
+        "singapore"
       ]
     },
     {
@@ -236,7 +235,7 @@
         35,
         -9,
         370,
-        416
+        392
       ],
       "color": "#3F789E",
       "font_size": 24,
