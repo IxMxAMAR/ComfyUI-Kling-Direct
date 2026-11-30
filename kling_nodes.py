@@ -830,13 +830,13 @@ class KlingDirect_AssetUpload(AlwaysExecuteMixin):
         client = _make_client(auth)
         if asset_type == "image":
             if image_path:
-                return (_extract_asset_id(client.upload_asset(file_path=_contained_path(folder_paths.get_annotated_filepath(image_path)), asset_type="image")), "")
+                return (_extract_asset_id(client.upload_asset(file_path=_contained_path(image_path if os.path.isabs(image_path) else folder_paths.get_annotated_filepath(image_path)), asset_type="image")), "")
             if image is not None:
                 return (_extract_asset_id(client.upload_asset(b64_data=tensor_to_base64_string(image), asset_type="image")), "")
             raise ValueError("Kling Image Upload requires either an image input or image_path.")
         elif asset_type == "video":
             if video_path:
-                return (_extract_asset_id(client.upload_asset(file_path=_contained_path(folder_paths.get_annotated_filepath(video_path)), asset_type="video")), "")
+                return (_extract_asset_id(client.upload_asset(file_path=_contained_path(video_path if os.path.isabs(video_path) else folder_paths.get_annotated_filepath(video_path)), asset_type="video")), "")
             raise ValueError("Kling Video Upload requires a video_path (Raw File).")
         raise ValueError("Unsupported Asset Type or missing data.")
 

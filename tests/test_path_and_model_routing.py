@@ -159,6 +159,15 @@ def test_asset_upload_sends_contained_file(folders, client):
     assert client.upload_asset.call_args.kwargs["file_path"] == os.path.realpath(folders["input"] / "a.png")
 
 
+def test_asset_upload_accepts_absolute_output_and_temp_paths(folders, client):
+    client.upload_asset.return_value = {"id": "m1"}
+    for folder, kind, key in (("output", "video", "video_path"), ("temp", "image", "image_path")):
+        f = folders[folder] / "x.bin"
+        f.write_bytes(b"x")
+        assert kn.KlingDirect_AssetUpload().upload(AUTH, kind, **{key: str(f)}) == ("m1", "")
+        assert client.upload_asset.call_args.kwargs["file_path"] == os.path.realpath(f)
+
+
 def test_advanced_lip_sync_measures_audio_in_temp_dir(folders, client, no_video_io):
     client.identify_face.return_value = {"session_id": "s", "face_data": [{"face_id": "f", "start_time": 0}]}
     client.advanced_lip_sync.return_value = "t"

@@ -2,3 +2,5 @@ tests/
 conftest.py
 pytest.ini
 test_*.py
+workflows/32_cloud_uploader.json
+workflows/52_lipsync_pipeline.json
