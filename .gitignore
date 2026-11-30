@@ -6,6 +6,7 @@ __pycache__/
 .pytest_cache/
 tests/_test_output/
 tests/_test_input/
+tests/_test_temp/
 .tox/
 .venv/
 *.egg-info/
