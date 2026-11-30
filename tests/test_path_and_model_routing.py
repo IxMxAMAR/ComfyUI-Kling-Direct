@@ -2,6 +2,7 @@
 Every HTTP call is mocked -- no real Kling API calls are made."""
 
 import os
+import subprocess
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -76,10 +77,44 @@ def test_contained_path_rejects_sibling_with_same_prefix(folders, tmp_path):
 
 
 def test_contained_path_rejects_foreign_path_without_touching_filesystem(folders):
-    with patch.object(kn.os.path, "realpath", side_effect=AssertionError("filesystem access")):
+    realpath = os.path.realpath
+
+    def guarded(p, *a, **k):
+        if "attacker-host" in str(p) or "other" in str(p):
+            raise AssertionError("filesystem access")
+        return realpath(p, *a, **k)
+
+    with patch.object(kn.os.path, "realpath", side_effect=guarded):
         for foreign in (r"\\attacker-host\share\x.png", "//attacker-host/share/x.png", r"Z:\other\x.png"):
             with pytest.raises(ValueError, match="input, output or temp"):
                 kn._contained_path(foreign)
+
+
+def test_contained_path_accepts_its_own_output_when_a_folder_is_linked(tmp_path):
+    real_out = tmp_path / "real_output"
+    real_out.mkdir()
+    link = tmp_path / "output"
+    try:
+        os.symlink(real_out, link, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real_out)], check=True, capture_output=True)
+    (real_out / "a.mp4").write_bytes(b"x")
+    with patch.object(kn, "folder_paths") as fp:
+        fp.get_input_directory.return_value = str(tmp_path / "input")
+        fp.get_output_directory.return_value = str(link)
+        fp.get_temp_directory.return_value = str(tmp_path / "temp")
+        first = kn._contained_path(str(link / "a.mp4"))
+        assert kn._contained_path(first) == first
+
+
+def test_contained_path_ignores_case_on_windows(folders):
+    if os.name != "nt":
+        pytest.skip("Windows-only")
+    f = folders["input"] / "a.png"
+    f.write_bytes(b"x")
+    assert os.path.normcase(kn._contained_path(str(f).lower())) == os.path.normcase(os.path.realpath(f))
 
 
 # --------------------------------------------------------------------------
