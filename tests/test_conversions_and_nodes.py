@@ -18,7 +18,6 @@ from kling_nodes import (
     load_audio_to_tensor,
     _empty_audio,
     _sanitize_filename,
-    _check_public_https,
     download_to_output,
     KlingDirect_CameraPreset,
     KlingDirect_AspectRatioPicker,
@@ -125,32 +124,68 @@ def _resolves_to(*addrs):
     return patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", (a, 443)) for a in addrs])
 
 
-@pytest.mark.parametrize("url", ["file:///etc/passwd", "gopher://internal/data", "http://example.com/v.mp4", "", None])
-def test_check_public_https_rejects_non_https(url):
+BAD_URLS = ["file:///etc/passwd", "gopher://internal/data", "http://p1.klingai.com/v.mp4", "https://user@p1.klingai.com/v.mp4",
+            "https://evil.example\\@p1.klingai.com/v.mp4", "https:///v.mp4", "", None]
+
+
+@pytest.mark.parametrize("url", BAD_URLS)
+def test_check_result_url_rejects_non_https(url):
     with pytest.raises(ValueError):
-        _check_public_https(url)
+        kn._check_result_url(url)
 
 
-@pytest.mark.parametrize("addr", ["127.0.0.1", "10.0.0.5", "192.168.1.9", "169.254.169.254", "::1", "::ffff:127.0.0.1", "224.0.0.1", "0.0.0.0"])
-def test_check_public_https_rejects_non_public_addresses(addr):
+@pytest.mark.parametrize("url", ["https://files.example/v.mp4", "https://klingai.com.evil.example/v.mp4", "https://evilklingai.com/v.mp4", "https://127.0.0.1/v.mp4"])
+def test_check_result_url_rejects_other_hosts(url):
+    with pytest.raises(ValueError, match="refusing to download"):
+        kn._check_result_url(url)
+
+
+@pytest.mark.parametrize("url", ["https://cdn.klingai.com/a/v.mp4", "https://V4-kling.kechuangai.com/v.mp4", "https://kling.ai/v.mp4"])
+def test_check_result_url_accepts_kling_domains(url):
+    assert kn._check_result_url(url) == url
+
+
+@pytest.mark.parametrize("extract, result", [
+    (lambda r: kn._extract_video_url(r), {"videos": [{"id": "1", "url": "https://cdn.other.example/v.mp4"}]}),
+    (lambda r: kn._extract_image_url(r), {"images": [{"index": 0, "url": "https://cdn.other.example/v.png"}]}),
+    (lambda r: kn._extract_audio_url(r), {"audios": [{"url_mp3": "https://cdn.other.example/v.mp3", "duration": "3"}]}),
+])
+def test_hosts_returned_by_the_api_can_be_downloaded(monkeypatch, extract, result):
+    monkeypatch.setattr(kn, "_result_hosts", set())
+    with pytest.raises(ValueError):
+        kn._check_result_url("https://cdn.other.example/x")
+    extract({"task_result": result})
+    assert kn._result_hosts == {"cdn.other.example"}
+    kn._check_result_url("https://cdn.other.example/x")
+
+
+PRIVATE = ["127.0.0.1", "10.0.0.5", "192.168.1.9", "169.254.169.254", "100.64.0.1", "224.0.0.1", "0.0.0.0", "::1", "fe80::1%3", "fd00::1",
+           "fec0::1", "::127.0.0.1", "::ffff:127.0.0.1", "2002:7f00:1::", "64:ff9b::7f00:1", "64:ff9b::a9fe:a9fe"]
+
+
+@pytest.mark.parametrize("addr", PRIVATE)
+def test_public_addresses_rejects_non_public(addr):
     with _resolves_to(addr), pytest.raises(ValueError, match="non-public"):
-        _check_public_https("https://files.example/v.mp4")
+        kn._public_addresses("https://cdn.klingai.com/v.mp4")
 
 
-def test_check_public_https_rejects_mixed_resolution():
+def test_public_addresses_rejects_mixed_resolution():
     with _resolves_to("93.184.216.34", "10.0.0.1"), pytest.raises(ValueError, match="non-public"):
-        _check_public_https("https://files.example/v.mp4")
+        kn._public_addresses("https://cdn.klingai.com/v.mp4")
 
 
-def test_check_public_https_rejects_unresolvable_host():
+def test_public_addresses_rejects_unresolvable_host():
+    """A failed lookup is retried like any other connection error, so a finished result isn't lost."""
+    import requests
     import socket
-    with patch("socket.getaddrinfo", side_effect=socket.gaierror), pytest.raises(ValueError, match="resolve"):
-        _check_public_https("https://nope.invalid/v.mp4")
+    with patch("socket.getaddrinfo", side_effect=socket.gaierror), pytest.raises(requests.exceptions.ConnectionError, match="resolve"):
+        kn._public_addresses("https://nope.klingai.com/v.mp4")
 
 
-def test_check_public_https_accepts_public_https():
-    with _resolves_to("93.184.216.34"):
-        assert _check_public_https("https://example.com/path/to/video.mp4") == "https://example.com/path/to/video.mp4"
+@pytest.mark.parametrize("addr", ["93.184.216.34", "2606:4700::1111", "64:ff9b::5db8:d822"])
+def test_public_addresses_accepts_public(addr):
+    with _resolves_to(addr, addr):
+        assert kn._public_addresses("https://cdn.klingai.com/v.mp4") == [addr]
 
 
 def _response(status=200, location=None, chunks=(b"data",)):
@@ -160,40 +195,82 @@ def _response(status=200, location=None, chunks=(b"data",)):
     return r
 
 
-def test_redirect_hops_are_rechecked():
-    hops = [_response(302, "https://internal.example/x"), _response()]
-    checked = []
+@pytest.fixture
+def no_proxy(monkeypatch):
+    monkeypatch.setattr("requests.sessions.get_environ_proxies", lambda *a, **k: {})
 
-    def check(url):
-        checked.append(url)
-        if "internal" in url:
-            raise ValueError("non-public")
-        return url
 
-    with patch("requests.get", side_effect=hops) as get, patch.object(kn, "_check_public_https", side_effect=check):
+def test_download_connects_to_the_checked_address(no_proxy):
+    """The name is looked up once: a second answer (DNS rebinding) is never used."""
+    answers = [[(2, 1, 6, "", ("93.184.216.34", 443))], [(2, 1, 6, "", ("127.0.0.1", 443))]]
+    with patch("socket.getaddrinfo", side_effect=answers) as lookup, patch("requests.Session.send", return_value=_response()) as send:
+        kn._open_result("https://cdn.klingai.com/a/v.mp4?sig=1")
+    request = send.call_args.args[0]
+    assert lookup.call_count == 1
+    assert request.url == "https://93.184.216.34:443/a/v.mp4?sig=1" and request.headers["Host"] == "cdn.klingai.com"
+    assert send.call_args.kwargs["allow_redirects"] is False and send.call_args.kwargs["verify"] is not False
+
+
+def test_pinned_adapter_checks_tls_against_the_host_name():
+    pool = kn._PinnedAdapter("cdn.klingai.com").poolmanager.connection_from_url("https://93.184.216.34")
+    assert pool.conn_kw["server_hostname"] == "cdn.klingai.com" and not pool.conn_kw.get("assert_hostname")
+
+
+def test_download_tries_the_next_address(no_proxy):
+    import requests
+    with _resolves_to("2606:4700::1111", "93.184.216.34"), \
+         patch("requests.Session.send", side_effect=[requests.exceptions.ConnectionError("no route"), _response()]) as send:
+        kn._open_result("https://cdn.klingai.com/v.mp4")
+    assert [c.args[0].url for c in send.call_args_list] == ["https://[2606:4700::1111]:443/v.mp4", "https://93.184.216.34:443/v.mp4"]
+
+
+def test_download_through_a_proxy_keeps_the_host_name(monkeypatch):
+    monkeypatch.setattr("requests.sessions.get_environ_proxies", lambda *a, **k: {"https": "http://proxy.example:3128"})
+    with _resolves_to("93.184.216.34"), patch("requests.Session.get", return_value=_response()) as get:
+        kn._open_result("https://cdn.klingai.com/v.mp4")
+    assert get.call_args.args[0] == "https://cdn.klingai.com/v.mp4" and get.call_args.kwargs["allow_redirects"] is False
+
+
+def test_redirect_hops_are_rechecked(no_proxy):
+    def lookup(host, *args, **kwargs):
+        return [(2, 1, 6, "", ("10.0.0.1" if "internal" in host else "93.184.216.34", 443))]
+
+    with patch("socket.getaddrinfo", side_effect=lookup), \
+         patch("requests.Session.send", return_value=_response(302, "https://internal.klingai.com/x")) as send:
         with pytest.raises(ValueError, match="non-public"):
-            kn._open_public_https("https://cdn.example/v.mp4")
-    assert checked == ["https://cdn.example/v.mp4", "https://internal.example/x"]
-    assert get.call_count == 1 and get.call_args.kwargs["allow_redirects"] is False
+            kn._open_result("https://cdn.klingai.com/v.mp4")
+    assert send.call_count == 1
+
+
+def test_redirect_to_another_host_is_rejected(no_proxy):
+    with _resolves_to("93.184.216.34"), patch("requests.Session.send", return_value=_response(302, "https://files.example/x")) as send:
+        with pytest.raises(ValueError, match="refusing to download"):
+            kn._open_result("https://cdn.klingai.com/v.mp4")
+    assert send.call_count == 1
+
+
+def test_redirect_to_http_is_rejected(no_proxy):
+    with _resolves_to("93.184.216.34"), patch("requests.Session.send", return_value=_response(302, "http://cdn.klingai.com/v.mp4")):
+        with pytest.raises(ValueError, match="https"):
+            kn._open_result("https://cdn.klingai.com/v.mp4")
 
 
 def test_too_many_redirects_fail():
-    with patch("requests.get", side_effect=lambda *a, **k: _response(302, "https://cdn.example/next")), \
-         patch.object(kn, "_check_public_https", side_effect=lambda u: u):
+    with patch.object(kn, "_get_pinned", side_effect=lambda u: _response(302, "https://cdn.klingai.com/next")):
         with pytest.raises(ValueError, match="redirects"):
-            kn._open_public_https("https://cdn.example/v.mp4")
+            kn._open_result("https://cdn.klingai.com/v.mp4")
 
 
 def test_download_larger_than_cap_is_rejected_and_removed(tmp_path):
     target = tmp_path / "out.bin"
-    with patch.object(kn, "_open_public_https", return_value=_response(chunks=(b"x" * 10, b"x" * 10))):
+    with patch.object(kn, "_open_result", return_value=_response(chunks=(b"x" * 10, b"x" * 10))):
         with pytest.raises(ValueError, match="larger"):
             kn._download_to_file("https://cdn.example/v.mp4", str(target), max_bytes=15)
     assert not target.exists()
 
 
 def test_download_to_output_uses_whitelisted_extension(tmp_path):
-    with patch.object(kn, "folder_paths") as fp, patch.object(kn, "_check_public_https", side_effect=lambda u: u), \
+    with patch.object(kn, "folder_paths") as fp, patch.object(kn, "_check_result_url", side_effect=lambda u: u), \
          patch.object(kn, "_download_to_file"):
         fp.get_output_directory.return_value = str(tmp_path)
         _, name = download_to_output("https://cdn.example/v.mp4;x%20y")
@@ -231,8 +308,8 @@ def test_download_to_output_retries_and_cleans_up(tmp_path):
     with patch.object(kn, "folder_paths") as fp:
         fp.get_output_directory.return_value = output_dir
         # Simulate 3 connection errors -> RuntimeError raised
-        with patch("requests.get", side_effect=_req.exceptions.ConnectionError("boom")), \
-             patch("kling_nodes._check_public_https", side_effect=lambda u: u), \
+        with patch.object(kn, "_open_result", side_effect=_req.exceptions.ConnectionError("boom")), \
+             patch.object(kn, "_check_result_url", side_effect=lambda u: u), \
              patch("time.sleep"):
             with pytest.raises(RuntimeError, match="Download failed"):
                 download_to_output("https://example.com/v.mp4")
@@ -332,3 +409,12 @@ def test_video_to_file_writes_mp4(tmp_path):
         (file_path,) = KlingDirect_VideoToFile().write(video, fps=12, filename_prefix="t", codec="mp4v")
     assert os.path.exists(file_path)
     assert os.path.getsize(file_path) > 0
+
+
+def test_task_status_results_can_be_downloaded(monkeypatch):
+    monkeypatch.setattr(kn, "_result_hosts", set())
+    client = MagicMock()
+    client.get_task_status.return_value = {"data": {"task_status": "succeed", "task_result": {"videos": [{"url": "https://cdn.other.example/v.mp4"}]}}}
+    with patch.object(kn, "_make_client", return_value=client):
+        kn.KlingDirect_TaskStatus().check({}, "/v1/videos/text2video", "t")
+    assert kn._result_hosts == {"cdn.other.example"}

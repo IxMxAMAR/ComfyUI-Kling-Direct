@@ -55,7 +55,7 @@ def test_auth_node_accepts_api_key_without_access_secret(monkeypatch):
     for var in ("KLING_ACCESS_KEY", "KLING_SECRET_KEY", "KLING_API_KEY"):
         monkeypatch.delenv(var, raising=False)
     (auth,) = kn.KlingDirect_Auth().execute(api_key=" KEY ")
-    assert auth["api_key"] == "KEY"
+    assert "KEY" not in f"{auth}" and kn._make_client(auth).api_key == "KEY"
 
 
 def test_auth_node_never_reads_environment(monkeypatch):
@@ -436,7 +436,7 @@ def test_text_to_video_defaults_unchanged():
 
 
 def test_video_durations_cover_documented_range():
-    assert kn.VIDEO_DURATIONS == [str(d) for d in range(3, 31)]
+    assert kn.VIDEO_DURATIONS == [str(d) for d in range(3, 46)]
 
 
 def test_motion_control_models_match_documented_enum():
@@ -557,6 +557,12 @@ def test_avatar_node_sends_audio_inline_without_materials_upload(client, no_vide
     client.upload_asset.assert_not_called()
 
 
+def test_advanced_lip_sync_node_does_not_download_other_hosts(client):
+    with patch.object(kn, "download_to_output") as dl, pytest.raises(ValueError, match="sound_end_time"):
+        kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://a/x.mp3")
+    assert not dl.called and not client.identify_face.called
+
+
 def test_advanced_lip_sync_node_measures_audio_and_uses_face_start(client, no_video_io, tmp_path):
     client.identify_face.return_value = {"session_id": "s", "face_data": [{"face_id": "f", "start_time": 1500, "end_time": 9000}]}
     client.advanced_lip_sync.return_value = "t"
@@ -570,7 +576,7 @@ def test_advanced_lip_sync_node_measures_audio_and_uses_face_start(client, no_vi
 
     with patch.object(kn, "download_to_output", side_effect=fake_download), \
          patch.object(kn, "load_audio_to_tensor", return_value=clip):
-        kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://a/x.mp3", volume=10)
+        kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://cdn.klingai.com/x.mp3", volume=10)
     args, kwargs = client.advanced_lip_sync.call_args
     assert args[3:6] == (0, 5000, 1500) and kwargs["volume"] == 1.0
     assert not audio.exists()
@@ -614,7 +620,7 @@ def test_advanced_lip_sync_node_rejects_unmeasurable_audio(client, tmp_path):
     with patch.object(kn, "download_to_output", return_value=(str(audio), "a.mp3")), \
          patch.object(kn, "load_audio_to_tensor", return_value=kn._empty_audio()):
         with pytest.raises(ValueError, match="sound_end_time"):
-            kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://a/x.mp3")
+            kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://cdn.klingai.com/x.mp3")
     assert not audio.exists()
 
 

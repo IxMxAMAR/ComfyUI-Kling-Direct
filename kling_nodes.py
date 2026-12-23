@@ -11,6 +11,7 @@ v2.1.0 — full audit pass:
 """
 
 import json
+import math
 import torch
 import numpy as np
 from PIL import Image
@@ -27,19 +28,21 @@ import socket
 import cv2
 import shutil
 import time
+from requests.adapters import HTTPAdapter
+from requests.utils import select_proxy
 from urllib.parse import urljoin, urlparse
 from typing import Dict, Any, List, Optional, Tuple
 
 import folder_paths
 
 try:
-    from .kling_client import KlingClient, KlingAPIError, get_client, KLING_REGIONS, KLING4_VIDEO_MODELS, KLING4_IMAGE_MODEL
-    from .shared.auth import DualKeyAPIKeyNode
+    from .kling_client import KlingClient, KlingAPIError, get_client, KLING_REGIONS, KLING4_VIDEO_MODELS, KLING4_IMAGE_MODEL, KLING45_VIDEO_MODEL, KLING4_FRAME_MODELS, TASKS_ENDPOINT
+    from .shared.auth import DualKeyAPIKeyNode, check_key, protect_key, typed_key
     from .shared.node_utils import AlwaysExecuteMixin
 except ImportError:
     # Standalone import path (tests / direct script execution)
-    from kling_client import KlingClient, KlingAPIError, get_client, KLING_REGIONS, KLING4_VIDEO_MODELS, KLING4_IMAGE_MODEL
-    from shared.auth import DualKeyAPIKeyNode
+    from kling_client import KlingClient, KlingAPIError, get_client, KLING_REGIONS, KLING4_VIDEO_MODELS, KLING4_IMAGE_MODEL, KLING45_VIDEO_MODEL, KLING4_FRAME_MODELS, TASKS_ENDPOINT
+    from shared.auth import DualKeyAPIKeyNode, check_key, protect_key, typed_key
     from shared.node_utils import AlwaysExecuteMixin
 
 logger = logging.getLogger(__name__)
@@ -54,18 +57,27 @@ MIN_IMAGE_DIM = 300
 DOWNLOAD_CHUNK_SIZE = 8192
 DOWNLOAD_TIMEOUT = 120
 MAX_REDIRECTS = 5
+SAVE_FORMATS = ["auto", ".mp4", ".mp3", ".png", ".jpg"]
+# Domains in Kling's API docs. Results can also come from other CDN hosts; those are
+# added to _result_hosts when the API returns them.
+KLING_DOMAINS = ("klingai.com", "kling.ai", "kechuangai.com")
+_result_hosts = set()
+NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
 MAX_DOWNLOAD_BYTES = 2 * 1024 ** 3
 MAX_IMAGE_BYTES = 256 * 1024 ** 2
 MAX_VIDEO_FRAMES = 600
 SAFE_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+# First bytes of the audio/video files that may be decoded: MKV/WebM, AVI/WAV, Ogg, FLV, MPEG, TS/GIF, WMV, FLAC, AIFF
+MEDIA_SIGNATURES = (b"\x1a\x45\xdf\xa3", b"RIFF", b"OggS", b"FLV\x01", b"\x00\x00\x01", b"GIF8", b"\x30\x26\xb2\x75", b"fLaC", b"FORM")
+MP4_ATOMS = (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip")
 
 EMPTY_AUDIO = {"waveform": torch.zeros((1, 1, 1024)), "sample_rate": 44100}
 
-VIDEO_MODELS = ["kling-v3", "kling-v2-5-turbo", "kling-v2-6", "kling-v2-master", "kling-v1-6", *KLING4_VIDEO_MODELS]
-VIDEO_MODELS_I2V = ["kling-v3", "kling-v2-6", "kling-v2-master", "kling-v1-6", "kling-v2-5-turbo", *KLING4_VIDEO_MODELS]
+VIDEO_MODELS = ["kling-v3", "kling-v2-5-turbo", "kling-v2-6", "kling-v2-master", "kling-v1-6", *KLING4_FRAME_MODELS]
+VIDEO_MODELS_I2V = ["kling-v3", "kling-v2-6", "kling-v2-master", "kling-v1-6", "kling-v2-5-turbo", *KLING4_FRAME_MODELS]
 OMNI_VIDEO_MODELS = ["kling-video-o1", "kling-v3-omni", *KLING4_VIDEO_MODELS]
 MOTION_CONTROL_MODELS = ["kling-v2-6", "kling-v3"]
-VIDEO_DURATIONS = [str(d) for d in range(3, 31)]
+VIDEO_DURATIONS = [str(d) for d in range(3, 46)]
 # Kling 4.0 takes a resolution instead of a mode.
 KLING4_RESOLUTIONS = {"std": "720p", "pro": "1080p", "4k": "4k"}
 UPSCALE_MODELS = ["kling-v1", "kling-v3"]
@@ -133,6 +145,7 @@ def _extract_video_url(res: dict) -> str:
     videos = task_result.get("videos")
     if not videos:
         raise Exception(f"Kling task completed but returned no videos. task_result keys: {list(task_result.keys())}")
+    _note_result_hosts(videos)
     url = videos[0].get("url")
     if not url:
         raise Exception(f"Kling task completed but video has no URL. Video data: {videos[0]}")
@@ -152,7 +165,7 @@ def _extract_video_id(res: dict) -> str:
 
 def _task_images(res: dict) -> list:
     """Return task_result.images from a poll_task result."""
-    images = (res.get("task_result") or {}).get("images")
+    images = _note_result_hosts((res.get("task_result") or {}).get("images") or [])
     if not images:
         raise Exception(f"Kling task completed but returned no images. Response keys: {list(res.keys())}")
     return images
@@ -171,7 +184,7 @@ def _extract_image_url(res: dict, index: int = 0) -> str:
 
 def _extract_audio_url(res: dict) -> str:
     """Safely extract the first audio URL (mp3 when offered) from a task result."""
-    audios = (res.get("task_result") or {}).get("audios")
+    audios = _note_result_hosts((res.get("task_result") or {}).get("audios") or [])
     if not audios:
         raise Exception(f"Kling task completed but returned no audios. Response keys: {list(res.keys())}")
     url = audios[0].get("url_mp3") or audios[0].get("url")
@@ -239,9 +252,11 @@ def _make_client(auth: dict) -> KlingClient:
     variables here, so they are only ever sent to an official Kling gateway.
     `base_url` (set by KlingDirect_RegionSelector) must be one of KLING_REGIONS.
     """
-    api_key = auth.get("api_key") or os.environ.get("KLING_API_KEY", "").strip()
-    access_key = auth.get("access_key") or os.environ.get("KLING_ACCESS_KEY", "").strip()
-    secret_key = auth.get("secret_key") or os.environ.get("KLING_SECRET_KEY", "").strip()
+    api_key = typed_key(auth.get("api_key")) or os.environ.get("KLING_API_KEY", "").strip()
+    access_key = typed_key(auth.get("access_key")) or os.environ.get("KLING_ACCESS_KEY", "").strip()
+    secret_key = typed_key(auth.get("secret_key")) or os.environ.get("KLING_SECRET_KEY", "").strip()
+    for key in (api_key, access_key, secret_key):
+        check_key(key, "Kling AI")
     if not api_key:
         if not access_key:
             raise ValueError("No Kling AI access key provided. Enter it in the Kling AI Authentication node or set the KLING_ACCESS_KEY environment variable.")
@@ -281,31 +296,103 @@ def _contained_path(path: str) -> str:
     raise ValueError("Kling: path must be inside ComfyUI's input, output or temp folder")
 
 
-def _check_public_https(url: str) -> str:
-    """Return url if it is https and its host resolves only to public addresses."""
+def _input_file(name: str) -> str:
+    """Resolve a file widget value to a path inside ComfyUI's input, output or temp folder.
+
+    A linked value skips ComfyUI's own check of the file list, and get_annotated_filepath opens
+    the path, so a network path is handled by _contained_path alone.
+    """
+    if os.path.isabs(name) or name.replace("\\", "/").startswith("//"):
+        return _contained_path(name)
+    return _contained_path(folder_paths.get_annotated_filepath(name))
+
+
+def _note_result_hosts(items: list) -> list:
+    """Remember which hosts Kling serves these result files from, so they can be downloaded. Returns items."""
+    for item in items:
+        for key, value in item.items():
+            if "url" in key and isinstance(value, str):
+                _result_hosts.add(urlparse(value).hostname)
+    return items
+
+
+def _check_result_url(url: str) -> str:
+    """Return url if it is https and on a Kling domain or a host Kling returned a result from."""
     if not url or not isinstance(url, str):
         raise ValueError("Kling: download URL is empty or non-string.")
     parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
+    host = parsed.hostname
+    if parsed.scheme != "https" or not host or "@" in parsed.netloc or "\\" in parsed.netloc:
+        raise ValueError("Kling: only https URLs can be downloaded.")
+    if host not in _result_hosts and not any(host == d or host.endswith("." + d) for d in KLING_DOMAINS):
+        raise ValueError(f"Kling: refusing to download from {host}. Only files returned by the Kling API can be downloaded.")
+    return url
+
+
+def _is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%")[0])
+    if ip.version == 6:
+        if ip.is_site_local or int(ip) >> 32 == 0:
+            return False
+        # look at the IPv4 address inside mapped, 6to4 and NAT64 addresses
+        nat64 = ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF) if ip in NAT64_NETWORK else None
+        ip = ip.ipv4_mapped or ip.sixtofour or nat64 or ip
+    return ip.is_global and not ip.is_multicast
+
+
+def _public_addresses(url: str) -> list:
+    """Resolve an https url's host and return its addresses, which must all be public."""
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or not parsed.hostname or "@" in parsed.netloc or "\\" in parsed.netloc:
         raise ValueError("Kling: only https URLs can be downloaded.")
     try:
         infos = socket.getaddrinfo(parsed.hostname, parsed.port or 443, type=socket.SOCK_STREAM)
     except socket.gaierror:
-        raise ValueError(f"Kling: could not resolve host {parsed.hostname}.") from None
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0].split("%")[0])
-        if ip.version == 6 and ip.ipv4_mapped:
-            ip = ip.ipv4_mapped
-        if not ip.is_global or ip.is_multicast:
-            raise ValueError(f"Kling: refusing to download from non-public host {parsed.hostname}.")
-    return url
+        raise requests.exceptions.ConnectionError(f"Kling: could not resolve host {parsed.hostname}.") from None
+    addresses = list(dict.fromkeys(info[4][0] for info in infos))
+    if not all(_is_public_address(a) for a in addresses):
+        raise ValueError(f"Kling: refusing to download from non-public host {parsed.hostname}. If a VPN or proxy app answers "
+                         "DNS with its own addresses (TUN / fake-IP mode), set HTTPS_PROXY to it or turn that mode off.")
+    return addresses
 
 
-def _open_public_https(url: str):
-    """GET a public https URL as a stream, re-checking every redirect hop."""
+class _PinnedAdapter(HTTPAdapter):
+    """Connects to the IP address in the URL while TLS is checked against the real host name."""
+
+    def __init__(self, hostname: str):
+        self._hostname = hostname
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, server_hostname=self._hostname, **kwargs)
+
+
+def _get_pinned(url: str):
+    """GET url from an address that passed _public_addresses, so a second DNS lookup can't change the target."""
+    session = requests.Session()
+    settings = session.merge_environment_settings(url, {}, True, None, None)
+    if select_proxy(url, settings["proxies"]):
+        # the user's proxy looks the name up itself
+        return session.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False)
+    addresses = _public_addresses(url)
+    parsed = urlparse(url)
+    session.mount("https://", _PinnedAdapter(parsed.hostname))
+    for i, address in enumerate(addresses):
+        netloc = f"[{address}]" if ":" in address else address
+        pinned = parsed._replace(netloc=f"{netloc}:{parsed.port or 443}").geturl()
+        request = session.prepare_request(requests.Request("GET", pinned, headers={"Host": parsed.netloc}))
+        try:
+            return session.send(request, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False, **settings)
+        except requests.exceptions.ConnectionError:
+            if i == len(addresses) - 1:
+                raise
+
+
+def _open_result(url: str):
+    """GET a Kling result file as a stream. Every redirect must stay on a host Kling serves results from."""
     for _ in range(MAX_REDIRECTS + 1):
-        _check_public_https(url)
-        response = requests.get(url, stream=True, timeout=DOWNLOAD_TIMEOUT, allow_redirects=False)
+        _check_result_url(url)
+        response = _get_pinned(url)
         if response.is_redirect:
             url = urljoin(url, response.headers.get("Location", ""))
             response.close()
@@ -316,7 +403,7 @@ def _open_public_https(url: str):
 
 
 def _download_bytes(url: str, max_bytes: int) -> bytes:
-    response = _open_public_https(url)
+    response = _open_result(url)
     try:
         data = bytearray()
         for chunk in response.iter_content(chunk_size=DOWNLOAD_CHUNK_SIZE):
@@ -329,7 +416,7 @@ def _download_bytes(url: str, max_bytes: int) -> bytes:
 
 
 def _download_to_file(url: str, file_path: str, max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
-    response = _open_public_https(url)
+    response = _open_result(url)
     try:
         size = 0
         with open(file_path, "wb") as f:
@@ -350,6 +437,30 @@ def _safe_extension(path: str, default: str = "") -> str:
     """Lower-case extension (with dot) of path, or default if it is not a plain 1-8 char extension."""
     ext = os.path.splitext(path)[1].lower()
     return ext if re.fullmatch(r"\.[a-z0-9]{1,8}", ext) else default
+
+
+def _check_media_file(path: str) -> None:
+    """Require a known audio/video container, whatever the extension says. FFmpeg opens the files and
+    network paths listed in a playlist (HLS, DASH, ffconcat), so playlists must not reach it."""
+    if not os.path.isfile(path):
+        return
+    with open(path, "rb") as f:
+        start, head = 0, f.read(256)
+        # FFmpeg skips leading ID3 tags, so look at what follows them
+        while len(head) >= 10 and head.startswith(b"ID3"):
+            size = 0
+            for b in head[6:10]:
+                size = size << 7 | b & 0x7F
+            start += size + (20 if head[5] & 0x10 else 10)
+            f.seek(start)
+            head = f.read(256)
+    # XML can be written so that bytes 4-8 look like an MP4 atom
+    xml = head[:2] in (b"\xff\xfe", b"\xfe\xff") or head.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"<")
+    # MPEG-TS packets start with "G" and are 188, 192 (4 bytes before the "G") or 204 bytes long
+    mpeg_ts = any(head[i:i + 1] == head[i + size:i + size + 1] == b"G" for i, size in ((0, 188), (4, 192), (0, 204)))
+    mpeg_audio = head[:1] == b"\xff" and head[1:2] >= b"\xe0"
+    if xml or not (head.startswith(MEDIA_SIGNATURES) or head[4:8] in MP4_ATOMS or mpeg_ts or mpeg_audio):
+        raise ValueError(f"Kling: {os.path.basename(path)} is not a supported video or audio file.")
 
 
 VOICES_CONFIG = {
@@ -407,19 +518,21 @@ def normalize_prompts(prompt: str) -> str:
     prompt = re.sub(r"(?<!\w)@video(?P<idx>\d*)(?!\w)", _video_repl, prompt)
     return prompt
 
-def _kling4_prompt(prompt: str) -> str:
-    """Kling 4.0 refers to inputs as @image_1 / @video_1 (the id sent with each input)."""
-    validate_prompt_length(prompt, 26000)
+def _kling4_prompt(prompt: str, model_name: str = "") -> str:
+    """Kling 4.x refers to inputs as @image_1 / @video_1 (the id sent with each input)."""
+    validate_prompt_length(prompt, 52000 if model_name == KLING45_VIDEO_MODEL else 26000)
     return re.sub(r"(?<!\w)@(image|video)(\d*)(?!\w)", lambda m: f"@{m.group(1)}_{m.group(2) or '1'}", prompt or "")
 
 
 def _kling4_resolution(model_name: str, mode: str) -> str:
+    if model_name == KLING45_VIDEO_MODEL:
+        return "480p" if mode == "std" else "1080p"
     return "720p" if model_name == "kling-4.0-flash" else KLING4_RESOLUTIONS[mode]
 
 
 def _kling4_unsupported(camera_control=None, shot_list=""):
     if camera_control or (shot_list or "").strip():
-        raise ValueError("Kling 4.0 does not take camera_control or shot_list; describe the camera and shots in the prompt.")
+        raise ValueError("Kling 4.x does not take camera_control or shot_list; describe the camera and shots in the prompt.")
 
 
 def tensor_to_base64_string(image: torch.Tensor, max_bytes: int = 8 * 1024 * 1024) -> str:
@@ -554,9 +667,9 @@ def audio_to_base64_string(audio: Dict[str, Any], target_sr: int = TARGET_SAMPLE
 
 
 def download_to_output(url: str, ext: str = "mp4", retries: int = 3, directory: str = None) -> tuple:
-    """Download a public https URL to ComfyUI's output dir (or `directory`), retrying
+    """Download a Kling result to ComfyUI's output dir (or `directory`), retrying
     on transient errors and removing partial files on failure."""
-    url = _check_public_https(url)
+    url = _check_result_url(url)
     output_dir = directory or folder_paths.get_output_directory()
     os.makedirs(output_dir, exist_ok=True)
 
@@ -585,7 +698,19 @@ def download_to_output(url: str, ext: str = "mp4", retries: int = 3, directory: 
                 time.sleep(wait)
     raise RuntimeError(f"[KLING] Download failed after {retries} attempts: {type(last_err).__name__}: {last_err}")
 
-def load_video_to_tensor(video_path: str) -> torch.Tensor:
+def _count_frames(video_path: str) -> int:
+    """Count the frames of a video whose container doesn't say, such as a WebM recorded in a browser."""
+    cap = cv2.VideoCapture(video_path)
+    try:
+        total = 0
+        while cap.grab():
+            total += 1
+        return total
+    finally:
+        cap.release()
+
+
+def load_video_to_tensor(video_path: str, frame_count: int = 0) -> torch.Tensor:
     """Load video frames into a ComfyUI image-batch tensor [N,H,W,C] in [0,1].
 
     v2.1 fixes:
@@ -597,18 +722,22 @@ def load_video_to_tensor(video_path: str) -> torch.Tensor:
       np.stack copy (which doubles memory) and the subsequent .float() cast
       (which doubles it again).
     """
+    _check_media_file(video_path)
     cap = cv2.VideoCapture(video_path)
     try:
         if not cap.isOpened():
             raise Exception(f"[KLING] Could not open video file: {os.path.basename(video_path)}")
 
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        counted = frame_count > 0
+        total_frames = frame_count or int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total_frames <= 0:
+            counted, total_frames = True, _count_frames(video_path)
         fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
         step = 1
         if total_frames > MAX_VIDEO_FRAMES:
-            step = max(1, total_frames // MAX_VIDEO_FRAMES)
-            logger.info(f"[KLING] Video has {total_frames} frames -- subsampling every {step}th frame (keeping ~{total_frames // step} frames) to avoid OOM.")
+            step = math.ceil(total_frames / MAX_VIDEO_FRAMES)
+            logger.info(f"[KLING] Video has {total_frames} frames -- keeping 1 of every {step} (~{total_frames // step} frames, {fps / step:.2f} fps) to avoid OOM.")
 
         # First pass: count + sample first frame to learn (H, W).
         first_frame = None
@@ -620,12 +749,7 @@ def load_video_to_tensor(video_path: str) -> torch.Tensor:
         h, w, _ = peek.shape
 
         # How many frames will we keep? With subsampling at `step`, ceiling of total/step.
-        if total_frames > 0:
-            est_kept = max(1, (total_frames + step - 1) // step)
-        else:
-            est_kept = MAX_VIDEO_FRAMES  # unknown — bound to safety cap
-        # Cap conservatively to avoid huge pre-alloc on bogus headers.
-        est_kept = min(est_kept, MAX_VIDEO_FRAMES + 50)
+        est_kept = max(1, (total_frames + step - 1) // step)
 
         try:
             # Pre-allocate the final tensor directly. Peak RAM ~ est_kept*h*w*3*4 bytes.
@@ -656,6 +780,14 @@ def load_video_to_tensor(video_path: str) -> torch.Tensor:
 
         if kept == 0:
             raise Exception(f"[KLING] Video '{os.path.basename(video_path)}' contains no readable frames.")
+        if not counted and kept < est_kept and math.ceil(frame_idx / MAX_VIDEO_FRAMES) < step:
+            # The header's estimate was too high (MKV and WebM), so more frames fit
+            del out
+            return load_video_to_tensor(video_path, frame_idx)
+        if not counted and all(cap.grab() for _ in range(step)):
+            # The header only gave an estimate that was too low (MPEG program streams)
+            del out
+            return load_video_to_tensor(video_path, _count_frames(video_path))
         # Trim if we over-allocated.
         if kept < est_kept:
             out = out[:kept].contiguous()
@@ -666,7 +798,7 @@ def load_video_to_tensor(video_path: str) -> torch.Tensor:
 
 def download_to_tensor(url: str, retries: int = 3) -> torch.Tensor:
     """Download an image URL and return as a ComfyUI IMAGE tensor [1,H,W,C]."""
-    url = _check_public_https(url)
+    url = _check_result_url(url)
     last_err = None
     for attempt in range(retries):
         try:
@@ -689,6 +821,7 @@ def _empty_audio() -> Dict[str, Any]:
 def load_audio_to_tensor(file_path: str) -> Dict[str, Any]:
     try:
         import torchaudio
+        _check_media_file(file_path)
         waveform, sample_rate = torchaudio.load(file_path)
         return {"waveform": waveform.unsqueeze(0), "sample_rate": sample_rate}
     except ImportError:
@@ -747,7 +880,7 @@ class KlingDirect_Auth(DualKeyAPIKeyNode):
 
     def execute(self, access_key: str = "", secret_key: str = "", debug: bool = False, api_key: str = ""):
         ak, sk = self.provide_keys(access_key, secret_key)
-        return ({"access_key": ak, "secret_key": sk, "api_key": api_key.strip(), "debug": debug},)
+        return ({"access_key": ak, "secret_key": sk, "api_key": protect_key(api_key), "debug": debug},)
 
 
 # --- Config / Utility Nodes ---
@@ -764,7 +897,7 @@ class KlingDirect_VideoLoader:
     CATEGORY = "Kling AI/Config"
 
     def load_video(self, video):
-        video_path = _contained_path(folder_paths.get_annotated_filepath(video))
+        video_path = _input_file(video)
         return (load_video_to_tensor(video_path), video_path, load_audio_to_tensor(video_path))
 
 
@@ -780,7 +913,7 @@ class KlingDirect_RawFileLoader:
     CATEGORY = "Kling AI/Config"
 
     def load(self, filename):
-        file_path = _contained_path(folder_paths.get_annotated_filepath(filename))
+        file_path = _input_file(filename)
         if not os.path.isfile(file_path):
             raise ValueError(f"Kling: file not found: {os.path.basename(file_path)}")
         return (file_path,)
@@ -790,9 +923,9 @@ class KlingDirect_RawFileSaver:
     @classmethod
     def INPUT_TYPES(s):
         return {"required": {
-            "url_or_path": ("STRING", {"default": "", "forceInput": True, "tooltip": "Public https URL, or a file inside the ComfyUI input, output or temp folder, to save."}),
+            "url_or_path": ("STRING", {"default": "", "forceInput": True, "tooltip": "URL returned by a Kling node, or a file inside the ComfyUI input, output or temp folder, to save."}),
             "filename_prefix": ("STRING", {"default": "kling_save", "tooltip": "Prefix for the saved filename."}),
-            "format": (["auto", ".mp4", ".mp3", ".png", ".jpg"], {"default": "auto", "tooltip": "Output format. 'auto' detects from URL."})
+            "format": (SAVE_FORMATS, {"default": "auto", "tooltip": "Output format. 'auto' detects from URL."})
         }}
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("saved_path",)
@@ -801,6 +934,8 @@ class KlingDirect_RawFileSaver:
     OUTPUT_NODE = True
 
     def save(self, url_or_path, filename_prefix, format):
+        if format not in SAVE_FORMATS:
+            raise ValueError("Kling: unknown format")
         if not url_or_path:
             return ("",)
         is_url = url_or_path.startswith(("http://", "https://"))
@@ -816,7 +951,14 @@ class KlingDirect_RawFileSaver:
         save_path = os.path.join(output_dir, filename)
         logger.info(f"[KLING] Saving file to: {save_path}")
         if is_url:
-            _download_to_file(url_or_path, save_path)
+            for attempt in range(3):
+                try:
+                    _download_to_file(url_or_path, save_path)
+                    break
+                except (requests.exceptions.RequestException, OSError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(2 * (2 ** attempt))
         else:
             shutil.copy2(source, save_path)
         return (save_path,)
@@ -842,13 +984,13 @@ class KlingDirect_AssetUpload(AlwaysExecuteMixin):
         client = _make_client(auth)
         if asset_type == "image":
             if image_path:
-                return (_extract_asset_id(client.upload_asset(file_path=_contained_path(image_path if os.path.isabs(image_path) else folder_paths.get_annotated_filepath(image_path)), asset_type="image")), "")
+                return (_extract_asset_id(client.upload_asset(file_path=_input_file(image_path), asset_type="image")), "")
             if image is not None:
                 return (_extract_asset_id(client.upload_asset(b64_data=tensor_to_base64_string(image), asset_type="image")), "")
             raise ValueError("Kling Image Upload requires either an image input or image_path.")
         elif asset_type == "video":
             if video_path:
-                return (_extract_asset_id(client.upload_asset(file_path=_contained_path(video_path if os.path.isabs(video_path) else folder_paths.get_annotated_filepath(video_path)), asset_type="video")), "")
+                return (_extract_asset_id(client.upload_asset(file_path=_input_file(video_path), asset_type="video")), "")
             raise ValueError("Kling Video Upload requires a video_path (Raw File).")
         raise ValueError("Unsupported Asset Type or missing data.")
 
@@ -919,12 +1061,12 @@ class KlingDirect_TextToVideo(AlwaysExecuteMixin):
             "auth": ("KLING_AUTH",),
             "prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Text description of the video to generate. Supports @image1 and @video1 references."}),
             "negative_prompt": ("STRING", {"default": "", "tooltip": "Things to avoid in the generated video."}),
-            "model_name": (VIDEO_MODELS, {"default": "kling-v3", "tooltip": "Kling model version. v3 for most uses, v2-master for cinematic quality. kling-4.0 and kling-4.0-flash need an API key."}),
-            "aspect_ratio": (VIDEO_ASPECT_RATIOS, {"default": "16:9", "tooltip": "Output video aspect ratio. 21:9 is for kling-4.0 and kling-4.0-flash only."}),
-            "duration": (VIDEO_DURATIONS, {"default": "5", "tooltip": "Video duration in seconds. Supported range varies by model (kling-v3 supports 3-15, kling-4.0 3-30, kling-4.0-flash 3-20)."}),
-            "mode": (VIDEO_MODES, {"default": "pro", "tooltip": "Generation mode: 'pro' for higher quality, 'std' for faster/cheaper, '4k' for 4K output (kling-v3). For kling-4.0 this selects the resolution: std = 720p, pro = 1080p, 4k = 4k; kling-4.0-flash is always 720p."}),
-            "sound": ("BOOLEAN", {"default": True, "tooltip": "Enable AI-generated sound effects and ambient audio. Not sent for kling-4.0 models."}),
-            "cfg_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Classifier-free guidance scale. Higher = more prompt adherence, lower = more creative. Not sent for kling-4.0 models."}),
+            "model_name": (VIDEO_MODELS, {"default": "kling-v3", "tooltip": "Kling model version. v3 for most uses, v2-master for cinematic quality. kling-4.0, kling-4.0-flash and kling-4.5-preview need an API key."}),
+            "aspect_ratio": (VIDEO_ASPECT_RATIOS, {"default": "16:9", "tooltip": "Output video aspect ratio. 4:3, 3:4 and 21:9 are for kling-4.0, kling-4.0-flash and kling-4.5-preview only."}),
+            "duration": (VIDEO_DURATIONS, {"default": "5", "tooltip": "Video duration in seconds. Supported range varies by model (kling-v3 supports 3-15, kling-4.0 3-30, kling-4.0-flash 3-20, kling-4.5-preview 3-45)."}),
+            "mode": (VIDEO_MODES, {"default": "pro", "tooltip": "Generation mode: 'pro' for higher quality, 'std' for faster/cheaper, '4k' for 4K output (kling-v3). For kling-4.0 this selects the resolution: std = 720p, pro = 1080p, 4k = 4k; kling-4.0-flash is always 720p. For kling-4.5-preview std makes a 480p draft that Draft to Video can finish; pro and 4k = 1080p."}),
+            "sound": ("BOOLEAN", {"default": True, "tooltip": "Enable AI-generated sound effects and ambient audio. Not sent for kling-4.0 and kling-4.5-preview."}),
+            "cfg_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Classifier-free guidance scale. Higher = more prompt adherence, lower = more creative. Not sent for kling-4.0 and kling-4.5-preview."}),
             "shot_type": (["natural", "wide_angle", "medium_shot", "close_up", "intelligence"], {"default": "natural", "tooltip": "Only 'intelligence' is sent: Kling splits the prompt into multiple shots itself. The other values have no effect."})
         }, "optional": {
             "camera_control": ("KLING_CAMERA",),
@@ -937,10 +1079,10 @@ class KlingDirect_TextToVideo(AlwaysExecuteMixin):
 
     def generate(self, auth, prompt, negative_prompt, model_name, aspect_ratio, duration, mode, sound, cfg_scale, shot_type="natural", camera_control=None, shot_list=""):
         client = _make_client(auth)
-        if model_name in KLING4_VIDEO_MODELS:
-            _require_api_key(client, "Kling 4.0")
+        if model_name in KLING4_FRAME_MODELS:
+            _require_api_key(client, model_name)
             _kling4_unsupported(camera_control, shot_list)
-            task_id = client.kling4_text_to_video(model_name, _kling4_prompt(prompt), _kling4_resolution(model_name, mode), aspect_ratio, duration)
+            task_id = client.kling4_text_to_video(model_name, _kling4_prompt(prompt, model_name), _kling4_resolution(model_name, mode), aspect_ratio, duration)
             endpoint = "/tasks"
         else:
             sound_val = "on" if sound else "off"
@@ -962,11 +1104,11 @@ class KlingDirect_ImageToVideo(AlwaysExecuteMixin):
             "image": ("IMAGE",),
             "prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Optional text prompt to guide the video generation from the image."}),
             "negative_prompt": ("STRING", {"default": "", "tooltip": "Things to avoid in the generated video."}),
-            "model_name": (VIDEO_MODELS_I2V, {"default": "kling-v3", "tooltip": "Kling model version for image-to-video. kling-4.0 and kling-4.0-flash need an API key."}),
-            "duration": (VIDEO_DURATIONS, {"default": "5", "tooltip": "Video duration in seconds. Supported range varies by model (kling-v3 supports 3-15, kling-4.0 3-30, kling-4.0-flash 3-20)."}),
-            "mode": (VIDEO_MODES, {"default": "pro", "tooltip": "Generation mode: 'pro' for higher quality, 'std' for faster/cheaper, '4k' for 4K output (kling-v3). For kling-4.0 this selects the resolution: std = 720p, pro = 1080p, 4k = 4k; kling-4.0-flash is always 720p."}),
-            "sound": ("BOOLEAN", {"default": True, "tooltip": "Enable AI-generated sound effects and ambient audio. Not sent for kling-4.0 models."}),
-            "cfg_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Classifier-free guidance scale. Higher = more prompt adherence, lower = more creative. Not sent for kling-4.0 models."})
+            "model_name": (VIDEO_MODELS_I2V, {"default": "kling-v3", "tooltip": "Kling model version for image-to-video. kling-4.0, kling-4.0-flash and kling-4.5-preview need an API key."}),
+            "duration": (VIDEO_DURATIONS, {"default": "5", "tooltip": "Video duration in seconds. Supported range varies by model (kling-v3 supports 3-15, kling-4.0 3-30, kling-4.0-flash 3-20, kling-4.5-preview 3-45)."}),
+            "mode": (VIDEO_MODES, {"default": "pro", "tooltip": "Generation mode: 'pro' for higher quality, 'std' for faster/cheaper, '4k' for 4K output (kling-v3). For kling-4.0 this selects the resolution: std = 720p, pro = 1080p, 4k = 4k; kling-4.0-flash is always 720p. For kling-4.5-preview std makes a 480p draft that Draft to Video can finish; pro and 4k = 1080p."}),
+            "sound": ("BOOLEAN", {"default": True, "tooltip": "Enable AI-generated sound effects and ambient audio. Not sent for kling-4.0 and kling-4.5-preview."}),
+            "cfg_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Classifier-free guidance scale. Higher = more prompt adherence, lower = more creative. Not sent for kling-4.0 and kling-4.5-preview."})
         }, "optional": {
             "image_tail": ("IMAGE",),
             "camera_control": ("KLING_CAMERA",),
@@ -979,10 +1121,10 @@ class KlingDirect_ImageToVideo(AlwaysExecuteMixin):
 
     def generate(self, auth, image, prompt, negative_prompt, model_name, duration, mode, sound, cfg_scale, image_tail=None, camera_control=None, shot_list=""):
         client = _make_client(auth)
-        if model_name in KLING4_VIDEO_MODELS:
-            _require_api_key(client, "Kling 4.0")
+        if model_name in KLING4_FRAME_MODELS:
+            _require_api_key(client, model_name)
             _kling4_unsupported(camera_control, shot_list)
-            task_id = client.kling4_image_to_video(model_name, tensor_to_base64_string(image), _kling4_prompt(prompt), _kling4_resolution(model_name, mode), duration, tensor_to_base64_string(image_tail))
+            task_id = client.kling4_image_to_video(model_name, tensor_to_base64_string(image), _kling4_prompt(prompt, model_name), _kling4_resolution(model_name, mode), duration, tensor_to_base64_string(image_tail))
             endpoint = "/tasks"
         else:
             sound_val = "on" if sound else "off"
@@ -1004,7 +1146,7 @@ class KlingDirect_VideoOmni(AlwaysExecuteMixin):
             "prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Text prompt. Use @image1, @video1 to reference optional inputs."}),
             "model_name": (OMNI_VIDEO_MODELS, {"default": "kling-video-o1", "tooltip": "Omni model version. kling-4.0 and kling-4.0-flash need an API key."}),
             "duration": (VIDEO_DURATIONS, {"default": "5", "tooltip": "Video duration in seconds (kling-4.0 supports 3-30, kling-4.0-flash 3-20)."}),
-            "aspect_ratio": (OMNI_VIDEO_ASPECT_RATIOS, {"default": "16:9", "tooltip": "Output video aspect ratio. 21:9 and adaptive are for kling-4.0 and kling-4.0-flash only."}),
+            "aspect_ratio": (OMNI_VIDEO_ASPECT_RATIOS, {"default": "16:9", "tooltip": "Output video aspect ratio. 4:3, 3:4, 21:9 and adaptive are for kling-4.0 and kling-4.0-flash only."}),
             "mode": (VIDEO_MODES, {"default": "pro", "tooltip": "Generation mode. 4k is supported by kling-v3-omni. For kling-4.0 this selects the resolution: std = 720p, pro = 1080p, 4k = 4k; kling-4.0-flash is always 720p."})
         }, "optional": {
             "image_1": ("IMAGE",),
@@ -1191,7 +1333,7 @@ class KlingDirect_AdvancedLipSync(AlwaysExecuteMixin):
             "volume": ("INT", {"default": 10, "min": 0, "max": 100, "tooltip": "Volume of the synced audio. 10 = normal; Kling caps the gain at 2x (20)."})
         }, "optional": {
             "sound_start_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "Start of the audio crop in ms."}),
-            "sound_end_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "End of the audio crop in ms. 0 = the full audio length (measured by downloading the audio, which must be a public https URL)."}),
+            "sound_end_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "End of the audio crop in ms. 0 = the full audio length (measured by downloading the audio, which only works for audio made by Kling; set this for audio hosted elsewhere)."}),
             "sound_insert_time": ("INT", {"default": 0, "min": 0, "max": 3600000, "tooltip": "Where in the video (ms) the audio is inserted. 0 = when the selected face first appears."}),
             "audio": ("AUDIO", {"tooltip": "Audio to sync, sent with the request instead of audio_url (2-60 s). Use this for audio made in the workflow, e.g. TTS."}),
         }}
@@ -1202,6 +1344,11 @@ class KlingDirect_AdvancedLipSync(AlwaysExecuteMixin):
 
     def generate(self, auth, video_url, audio_url, face_index=0, volume=10, sound_start_time=0, sound_end_time=0, sound_insert_time=0, audio=None):
         client = _make_client(auth)
+        if audio is None and not sound_end_time:
+            try:
+                _check_result_url(audio_url)
+            except ValueError as e:
+                raise ValueError(f"{e} Connect the audio input or set sound_end_time (ms).") from None
 
         print("[KLING] Identifying face in video...")
         ident_res = client.identify_face(video_url=video_url)
@@ -1696,7 +1843,7 @@ class KlingDirect_FastVideoSaver:
     @classmethod
     def INPUT_TYPES(s):
         return {"required": {
-            "url": ("STRING", {"default": "", "forceInput": True, "tooltip": "URL of the video to download and save."}),
+            "url": ("STRING", {"default": "", "forceInput": True, "tooltip": "URL returned by a Kling node, to download and save."}),
             "filename_prefix": ("STRING", {"default": "kling_fast", "tooltip": "Prefix for the saved filename."})
         }}
     RETURN_TYPES = ("STRING", "STRING")
@@ -1708,7 +1855,7 @@ class KlingDirect_FastVideoSaver:
     def save(self, url, filename_prefix):
         if not url:
             raise ValueError("FastVideoSaver requires a URL.")
-        url = _check_public_https(url)
+        url = _check_result_url(url)
         safe_prefix = _sanitize_filename(filename_prefix)
         output_dir = folder_paths.get_output_directory()
 
@@ -1875,6 +2022,8 @@ class KlingDirect_TaskStatus(AlwaysExecuteMixin):
         res = client.get_task_status(endpoint, task_id)
         data = res.get("data", {}) or {}
         status = data.get("task_status", "unknown")
+        for kind in ("videos", "images", "audios"):
+            _note_result_hosts((data.get("task_result") or {}).get(kind) or [])
         return (status, json.dumps(data, indent=2, default=str)[:8000], task_id)
 
 
@@ -1916,8 +2065,8 @@ class KlingDirect_KeyframeVideo(AlwaysExecuteMixin):
             "prompt": ("STRING", {"default": "", "multiline": True, "tooltip": "Optional motion description."}),
             "negative_prompt": ("STRING", {"default": ""}),
             "model_name": (VIDEO_MODELS_I2V, {"default": "kling-v3"}),
-            "duration": (["5", "10"], {"default": "5"}),
-            "mode": (MODES, {"default": "pro"}),
+            "duration": (VIDEO_DURATIONS, {"default": "5", "tooltip": "Video duration in seconds. Supported range varies by model (kling-v3 supports 3-15, kling-4.0 3-30, kling-4.0-flash 3-20, kling-4.5-preview 3-45)."}),
+            "mode": (MODES, {"default": "pro", "tooltip": "For kling-4.5-preview std makes a 480p draft that Draft to Video can finish; pro = 1080p."}),
             "cfg_scale": ("FLOAT", {"default": 0.5, "min": 0.0, "max": 1.0, "step": 0.05}),
         }, "optional": {
             "camera_control": ("KLING_CAMERA",),
@@ -1929,10 +2078,10 @@ class KlingDirect_KeyframeVideo(AlwaysExecuteMixin):
 
     def generate(self, auth, start_image, end_image, prompt, negative_prompt, model_name, duration, mode, cfg_scale, camera_control=None):
         client = _make_client(auth)
-        if model_name in KLING4_VIDEO_MODELS:
-            _require_api_key(client, "Kling 4.0")
+        if model_name in KLING4_FRAME_MODELS:
+            _require_api_key(client, model_name)
             _kling4_unsupported(camera_control)
-            task_id = client.kling4_image_to_video(model_name, tensor_to_base64_string(start_image), _kling4_prompt(prompt),
+            task_id = client.kling4_image_to_video(model_name, tensor_to_base64_string(start_image), _kling4_prompt(prompt, model_name),
                                                    _kling4_resolution(model_name, mode), duration, tensor_to_base64_string(end_image))
             endpoint = "/tasks"
         else:
@@ -1969,6 +2118,9 @@ class KlingDirect_VideoToFile:
     def write(self, video, fps, filename_prefix, codec):
         if video.dim() != 4 or video.shape[0] == 0:
             raise ValueError("VideoToFile expects an IMAGE batch [N,H,W,C] with N>=1.")
+        fps = float(fps)
+        if not math.isfinite(fps):  # cv2.VideoWriter never returns for infinity
+            raise ValueError("VideoToFile: fps must be a finite number.")
         output_dir = folder_paths.get_output_directory()
         os.makedirs(output_dir, exist_ok=True)
         safe = _sanitize_filename(filename_prefix)
@@ -1976,7 +2128,7 @@ class KlingDirect_VideoToFile:
         file_path = os.path.join(output_dir, filename)
         n, h, w, _c = video.shape
         fourcc = cv2.VideoWriter_fourcc(*codec)
-        writer = cv2.VideoWriter(file_path, fourcc, float(fps), (w, h))
+        writer = cv2.VideoWriter(file_path, fourcc, fps, (w, h))
         if not writer.isOpened():
             raise RuntimeError(f"cv2.VideoWriter failed to open with codec={codec}. Try mp4v.")
         try:
@@ -1986,7 +2138,7 @@ class KlingDirect_VideoToFile:
                 writer.write(bgr)
         finally:
             writer.release()
-        print(f"[KLING] VideoToFile wrote {n} frames @ {fps}fps -> {filename}")
+        print(f"[KLING] VideoToFile wrote {n} frames @ {fps:g}fps -> {filename}")
         return (file_path,)
 
 
@@ -2087,6 +2239,33 @@ class KlingDirect_TurboImageToVideo(AlwaysExecuteMixin):
         url = _extract_video_url(res)
         path, name = download_to_output(url)
         return (load_video_to_tensor(path), name, load_audio_to_tensor(path), url, task_id)
+
+
+class KlingDirect_DraftToVideo(AlwaysExecuteMixin):
+    """Finish a Kling 4.5 Preview 480p draft as a 1080p video (requires an API key)."""
+    @classmethod
+    def INPUT_TYPES(s):
+        return {"required": {
+            "auth": ("KLING_AUTH",),
+            "task_id": ("STRING", {"default": "", "tooltip": "Task ID of the kling-4.5-preview draft (mode std) to finish. Paste the ID of the draft you reviewed: a connected Text to Video or Image to Video node makes and bills a new draft on every queue, so mute or remove it."}),
+        }}
+    RETURN_TYPES = ("IMAGE", "STRING", "AUDIO", "STRING", "STRING")
+    RETURN_NAMES = ("video", "video_file", "audio", "url", "task_id")
+    FUNCTION = "generate"
+    CATEGORY = "Kling AI/Video"
+
+    def generate(self, auth, task_id):
+        client = _make_client(auth)
+        _require_api_key(client, KLING45_VIDEO_MODEL)
+        draft = client.get_task_status(TASKS_ENDPOINT, task_id)["data"]
+        draft_id = _extract_video_id(draft or {})
+        if not draft_id:
+            raise ValueError(f"Kling: task {task_id} has no video to finish. Use the task_id of a succeeded kling-4.5-preview draft (mode std).")
+        new_task_id = client.draft_to_video(draft_id)
+        res = client.poll_task(TASKS_ENDPOINT, new_task_id)
+        url = _extract_video_url(res)
+        path, name = download_to_output(url)
+        return (load_video_to_tensor(path), name, load_audio_to_tensor(path), url, new_task_id)
 
 
 class KlingDirect_CreateElement(AlwaysExecuteMixin):
@@ -2225,6 +2404,7 @@ NODE_CLASS_MAPPINGS = {
     "KlingDirect_MultiImageToVideo": KlingDirect_MultiImageToVideo,
     "KlingDirect_TurboTextToVideo": KlingDirect_TurboTextToVideo,
     "KlingDirect_TurboImageToVideo": KlingDirect_TurboImageToVideo,
+    "KlingDirect_DraftToVideo": KlingDirect_DraftToVideo,
 
     # Image
     "KlingDirect_ImageGen": KlingDirect_ImageGen,
@@ -2286,6 +2466,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "KlingDirect_MultiImageToVideo": "Kling Multi-Image to Video",
     "KlingDirect_TurboTextToVideo": "Kling 3.0 Turbo Text to Video",
     "KlingDirect_TurboImageToVideo": "Kling 3.0 Turbo Image to Video",
+    "KlingDirect_DraftToVideo": "Kling Draft to Video",
 
     # Image
     "KlingDirect_ImageGen": "Kling Image Generation",

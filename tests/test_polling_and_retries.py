@@ -3,10 +3,13 @@
 NO real Kling calls — every network method is mocked.
 """
 
+import ssl
 import time
 from unittest.mock import patch, MagicMock
 
 import pytest
+import requests
+from urllib3.exceptions import ConnectTimeoutError, MaxRetryError, NewConnectionError, ProtocolError, ProxyError, SSLError
 
 from kling_client import KlingClient, KlingAPIError, _PERMANENT_ERROR_CODES, _TRANSIENT_ERROR_CODES
 
@@ -140,3 +143,69 @@ def test_comfyui_interrupt_propagates_within_one_second():
         with patch.object(KlingClient, "_sleep_with_interrupt", raise_interrupt):
             with pytest.raises(InterruptedError):
                 c.poll_task("/v1/videos/text2video", "abc", timeout=60)
+
+
+# --------------------------------------------------------------------------
+# A POST creates paid work: it is only repeated when Kling cannot have got it
+# --------------------------------------------------------------------------
+
+def _connection_error(reason):
+    return requests.exceptions.ConnectionError(MaxRetryError(None, "/x", reason))
+
+
+REFUSED = NewConnectionError(None, "refused")
+NOT_SENT = [requests.exceptions.ConnectTimeout("timed out"), _connection_error(REFUSED), _connection_error(ProxyError("proxy", REFUSED)),
+            _connection_error(ProxyError("proxy", ConnectTimeoutError())),
+            _connection_error(ProxyError("proxy", OSError("Tunnel connection failed: 407 Proxy Authentication Required"))),
+            _connection_error(SSLError(ssl.SSLCertVerificationError(1, "certificate verify failed")))]
+MAYBE_SENT = [requests.exceptions.ReadTimeout("timed out"), requests.exceptions.ConnectionError(ProtocolError("Connection aborted.")),
+              _connection_error(ProtocolError("reset")), _connection_error(ProxyError("proxy", ConnectionResetError())),
+              _connection_error(SSLError(ssl.SSLError(1, "bad record mac"))), _connection_error(None), requests.exceptions.ConnectionError(),
+              requests.exceptions.ChunkedEncodingError("cut off")]
+
+
+def _http(status, body=None):
+    r = MagicMock(status_code=status, headers={}, text="<html>")
+    r.json.side_effect = None if body else ValueError
+    r.json.return_value = body
+    return r
+
+
+OK = {"code": 0, "data": {"task_id": "t"}}
+
+
+@pytest.mark.parametrize("failure", [*NOT_SENT, _http(429), _http(503), *(_http(200, {"code": c, "message": "busy"}) for c in (1302, 1303, 5001))], ids=repr)
+def test_post_is_repeated_when_it_was_not_accepted(failure):
+    c = KlingClient("ak", "sk", api_key="K")
+    with patch.object(c._session, "post", side_effect=[failure, _http(200, OK)]) as post, patch("time.sleep"):
+        assert c.draft_to_video("959") == "t"
+    assert post.call_count == 2
+
+
+@pytest.mark.parametrize("failure", [*MAYBE_SENT, *map(_http, (408, 500, 502, 504, 524)),
+                                     *(_http(s, {"code": c, "message": "busy"}) for s in (200, 504) for c in (5000, 5002))], ids=repr)
+def test_post_is_sent_once_when_it_may_have_been_accepted(failure):
+    c = KlingClient("ak", "sk", api_key="K")
+    with patch.object(c._session, "post", side_effect=[failure, _http(200, OK)]) as post, patch("time.sleep") as sleep:
+        with pytest.raises(Exception, match="may already be running: check the Kling console"):
+            c.draft_to_video("959")
+    assert post.call_count == 1 and not sleep.called
+
+
+@pytest.mark.parametrize("failure", [*NOT_SENT, *MAYBE_SENT, *map(_http, (408, 429, 500, 502, 503, 504, 520, 524)),
+                                     _http(504, {"code": 5002, "message": "busy"})], ids=repr)
+def test_polling_survives_network_and_server_errors(failure):
+    c = KlingClient("ak", "sk", api_key="K")
+    done = _http(200, {"code": 0, "data": {"task_status": "succeed"}})
+    with patch.object(c._session, "get", side_effect=[failure, done]) as get, patch("time.sleep"):
+        assert c.poll_task("/v1/videos/text2video", "t")["task_status"] == "succeed"
+    assert get.call_count == 2
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_client_errors_are_not_repeated(method):
+    c = KlingClient("ak", "sk", api_key="K")
+    with patch.object(c._session, method.lower(), return_value=_http(400)) as call, patch("time.sleep"):
+        with pytest.raises(Exception, match="Kling HTTP 400 at /x: <html>"):
+            c._request(method, "/x", {"a": 1})
+    assert call.call_count == 1

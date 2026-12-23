@@ -5,6 +5,65 @@ All notable changes to ComfyUI-Kling-Direct are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0] — 2026-12-23
+
+Adds Kling 4.5 Preview and limits downloads to Kling's own result files. Existing nodes keep
+their names, inputs and outputs.
+
+### Added
+
+- **Kling 4.5 Preview** (`kling-4.5-preview`, API key) in Text to Video, Image to Video and
+  Keyframe Video: 3-45 s, 1080p, or a 480p draft with mode `std`, with prompts up to 52,000 characters.
+- **Draft to Video** node: turns a 4.5 Preview draft into the 1080p final video. Paste the
+  `task_id` of the draft you reviewed, and mute or remove the Text / Image to Video node: it makes
+  and bills a new draft on every queue.
+- Keyframe Video offers durations from 3 to 45 s, like Image to Video (it had 5 and 10 s).
+- `requirements.txt`, so `opencv-python` is installed with the pack.
+
+### Changed
+
+- A request that creates a task is no longer sent again after a read timeout, a dropped connection,
+  HTTP 500 / 502 / 504 or Kling error 5000 / 5002, because Kling may already have accepted and billed
+  it. The node stops and asks you to check the Kling console. It is still retried when Kling can't be
+  reached, is busy (HTTP 429 / 503) or reports a rate limit or maintenance (1302, 1303, 5001).
+
+### Fixed
+
+- A failed DNS lookup is retried like other connection errors, so a finished result isn't lost.
+  Raw File Saver now makes three attempts too.
+- Behind a proxy, results download even when the PC itself can't resolve Kling's host names.
+- An HTTP 408 or any 5xx answer while waiting for a task no longer ends the wait at once.
+- Videos of 651 to 1199 frames (such as 45 s at 24 fps) lost their ending in the `video` output.
+  Above 600 frames the whole clip is now thinned evenly, keeping at most 600 frames: 1080 frames
+  become 540 at half the frame rate. `audio` keeps its full length, and the saved file is unchanged.
+- Videos without a frame count, such as a WebM recorded in a browser, no longer lose everything after
+  frame 600 or reserve memory for 600 frames.
+- Video to File stops with an error when a linked `fps` is infinite, instead of hanging ComfyUI.
+- Asset Upload labels a large image that is sent as JPEG as JPEG, not PNG.
+
+### Security
+
+- Video Loader and Raw File Loader no longer open a network path (`//host/share`) that reaches them through a link.
+  On Windows that contacted the host.
+- Video Loader only opens real video files. A playlist (HLS, DASH, ffconcat) saved under any name could
+  make it read files outside ComfyUI's folders or contact a network share.
+- Raw File Saver accepts only the listed `format` values. A linked value could write outside the
+  output folder.
+- The Authentication node hands the keys only to Kling nodes. Anything else it is linked to (a prompt, a file
+  name, a preview) gets a placeholder text, so linking it there by mistake doesn't expose the
+  key. Still, only type keys into workflows you trust. Kling nodes from API Toolkit that are
+  connected to this node need API Toolkit 1.9.0.
+- A malformed key is rejected without appearing in the error message.
+- Kling result files are the only thing the pack downloads now. A URL must be on a Kling
+  domain or on a host the Kling API returned a result from in this session. This applies to
+  Raw File Saver, Fast Video Saver and the audio length check in Advanced Lip Sync.
+  Files hosted elsewhere can still be sent to Kling as `video_url` / `audio_url`. In Advanced
+  Lip Sync, set `sound_end_time` for such an `audio_url` (or connect the `audio` input), otherwise
+  the node now stops with an error.
+- The host name is looked up once and the download connects to that checked address, so a
+  second DNS answer can no longer redirect it. TLS is still verified against the host name, and
+  every redirect has to stay on those hosts.
+
 ## [2.3.0] — 2026-11-30
 
 Adds Kling 4.0, Kling 4.0 Flash and Kling Image 4.0, and limits what the nodes

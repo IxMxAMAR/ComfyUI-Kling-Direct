@@ -29,9 +29,12 @@ import logging
 import os
 import io
 import re
+import ssl
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from typing import Optional, Dict, Any, List
+
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, SSLError
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,9 @@ KLING_REGIONS = {
 # Models served by the path-based API (/text-to-video/<model>, ...).
 KLING4_VIDEO_MODELS = ("kling-4.0", "kling-4.0-flash")
 KLING4_IMAGE_MODEL = "kling-4.0"
+KLING45_VIDEO_MODEL = "kling-4.5-preview"
+# Text and image to video also serve 4.5; omni does not.
+KLING4_FRAME_MODELS = (*KLING4_VIDEO_MODELS, KLING45_VIDEO_MODEL)
 
 
 def _check_base_url(base_url: str) -> str:
@@ -150,11 +156,32 @@ _TRANSIENT_ERROR_CODES = {1302, 1303, 5000, 5001, 5002}
 REQUEST_TIMEOUT = 60
 TASKS_ENDPOINT = "/tasks"
 UPLOAD_TIMEOUT = 120
+# A POST creates paid work, so it is only repeated when Kling cannot have accepted it. These two may follow an accepted one.
+_UNCONFIRMED_ERROR_CODES = {5000, 5002}
+UNCONFIRMED_ERROR = "Kling did not confirm the request ({}). The task may already be running: check the Kling console before queueing again."
 
 # JWT settings
 _JWT_TTL_SECONDS = 1800           # 30 min token lifetime (per Kling docs)
 _JWT_NBF_SKEW = 60                # widened from 5s to 60s for clock-skew tolerance
 _JWT_REUSE_SECONDS = 1500         # reuse cached token until 5 min before exp
+
+
+def _never_sent(error: requests.exceptions.RequestException) -> bool:
+    """True when no connection was made (DNS failure, refused, connect timeout, bad certificate, proxy refusal),
+    so Kling cannot have got the request."""
+    if isinstance(error, requests.exceptions.ConnectTimeout):
+        return True
+    reason = getattr(error.args[0], "reason", None) if error.args else None
+    reason = getattr(reason, "original_error", reason)  # a proxy error wraps the reason once more
+    if isinstance(reason, (NewConnectionError, ConnectTimeoutError)) or str(reason).startswith("Tunnel connection failed"):
+        return True
+    return isinstance(reason, SSLError) and isinstance(reason.args[0], ssl.SSLCertVerificationError)
+
+
+def _should_retry(method: str, status: int) -> bool:
+    if method == "POST":
+        return status in (429, 503)
+    return status in (408, 429) or status >= 500
 
 
 def _safe_task_id(task_id) -> str:
@@ -335,6 +362,9 @@ class KlingClient:
                         raise KlingAPIError(f"Kling API Error {code}: {msg}\n[Hint]: {hint}",
                                             code=code, status_code=response.status_code)
 
+                    if method.upper() == "POST" and code in _UNCONFIRMED_ERROR_CODES:
+                        raise KlingAPIError(UNCONFIRMED_ERROR.format(f"error {code}: {msg}"), code=code, status_code=response.status_code)
+
                     # Transient errors -- retry
                     if code in _TRANSIENT_ERROR_CODES and attempt < retries - 1:
                         wait = 60 if code == 5001 else (attempt + 1) * 5
@@ -346,13 +376,16 @@ class KlingClient:
                                         code=code, status_code=response.status_code)
 
                 # Handle standard HTTP errors (rate limits, server issues)
-                if response.status_code in (429, 502, 503, 504):
+                if _should_retry(method.upper(), response.status_code):
                     if attempt < retries - 1:
                         retry_after = response.headers.get("Retry-After")
                         wait = _parse_retry_after(retry_after, (attempt + 1) * 5)
                         print(f"[KLING] Status {response.status_code}. Retrying in {wait:.0f}s... (Attempt {attempt+1}/{retries})")
                         time.sleep(wait)
                         continue
+
+                if method.upper() == "POST" and (response.status_code in (408, 500, 502, 504) or response.status_code > 504):
+                    raise KlingAPIError(UNCONFIRMED_ERROR.format(f"HTTP {response.status_code}"), status_code=response.status_code)
 
                 # raise_for_status would attach the request object; catch and rewrap to
                 # avoid leaking the Authorization header in tracebacks.
@@ -371,6 +404,8 @@ class KlingClient:
                 # `e.request.headers["Authorization"]` which contains the signed
                 # JWT. Stringify the message only.
                 err_msg = type(e).__name__
+                if method.upper() == "POST" and not _never_sent(e):
+                    raise KlingAPIError(UNCONFIRMED_ERROR.format(err_msg)) from None
                 if attempt < retries - 1:
                     wait = (attempt + 1) * 2
                     print(f"[KLING] Connection error: {err_msg}. Retrying in {wait}s...")
@@ -734,7 +769,7 @@ class KlingClient:
 
     def kling4_text_to_video(self, model_name: str, prompt: str, resolution: str, aspect_ratio: str, duration: int) -> str:
         data = {"prompt": prompt, "settings": {"resolution": resolution, "aspect_ratio": aspect_ratio, "duration": int(duration)}}
-        return self._create_task(f"/text-to-video/{self._kling4_model(model_name)}", data)
+        return self._create_task(f"/text-to-video/{self._kling4_model(model_name, KLING4_FRAME_MODELS)}", data)
 
     def kling4_image_to_video(self, model_name: str, image_b64: str, prompt: str, resolution: str, duration: int, image_tail_b64: Optional[str] = None) -> str:
         contents = [{"type": "first_frame", "url": image_b64}]
@@ -743,7 +778,11 @@ class KlingClient:
         if image_tail_b64:
             contents.append({"type": "last_frame", "url": image_tail_b64})
         data = {"contents": contents, "settings": {"resolution": resolution, "duration": int(duration)}}
-        return self._create_task(f"/image-to-video/{self._kling4_model(model_name)}", data)
+        return self._create_task(f"/image-to-video/{self._kling4_model(model_name, KLING4_FRAME_MODELS)}", data)
+
+    def draft_to_video(self, draft_id: str) -> str:
+        data = {"draft_id": draft_id, "settings": {"resolution": "1080p"}}
+        return self._create_task(f"/draft-to-video/{KLING45_VIDEO_MODEL}", data)
 
     def kling4_omni_video(self, model_name: str, contents: List[Dict[str, Any]], resolution: str, aspect_ratio: str, duration: int, audio: Optional[str] = None) -> str:
         data = {"contents": contents, "settings": {"resolution": resolution, "aspect_ratio": aspect_ratio, "duration": int(duration), "audio": audio}}
@@ -779,7 +818,10 @@ class KlingClient:
                 file_content = open(file_path, "rb")
                 multipart_data.append(("file", (os.path.basename(file_path), file_content, mime_type)))
             elif b64_data:
-                multipart_data.append(("file", (f"upload.{fallback_ext}", io.BytesIO(base64.b64decode(b64_data)), fallback_mime)))
+                file_bytes = base64.b64decode(b64_data)
+                if file_bytes.startswith(b"\xff\xd8\xff"):  # large images are sent as JPEG
+                    fallback_ext, fallback_mime = "jpg", "image/jpeg"
+                multipart_data.append(("file", (f"upload.{fallback_ext}", io.BytesIO(file_bytes), fallback_mime)))
             else:
                 raise ValueError("upload_asset requires either file_path or b64_data.")
 

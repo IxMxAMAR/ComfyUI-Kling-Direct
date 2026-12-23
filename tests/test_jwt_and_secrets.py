@@ -1,9 +1,11 @@
 """JWT generation correctness and secret-leakage regression tests."""
 
 import base64
+import copy
 import hashlib
 import hmac
 import json
+import pickle
 import time
 import traceback
 from unittest.mock import patch, MagicMock
@@ -13,10 +15,25 @@ import requests
 
 import kling_client
 from kling_client import KlingClient, KlingAPIError, _strip_none, _parse_retry_after
+from shared.auth import ApiKey, check_key, typed_key
 
 
 SECRET = "super-secret-do-not-leak-1234567890abcdef"
 ACCESS = "AK-public-access-key-do-not-leak-9876"
+
+
+def test_format_strings_and_copies_do_not_reach_the_key():
+    """Format Text nodes evaluate "{a._api_key}" on whatever is linked to them."""
+    key = ApiKey("hidden-value")
+    for template in ("{a._api_key}", "{a.__dict__}", "{a.__dict__[_api_key]}"):
+        with pytest.raises(AttributeError):
+            template.format(a=key)
+    with pytest.raises(TypeError):
+        vars(key)
+    assert typed_key(copy.copy(key)) == typed_key(copy.deepcopy([key])[0]) == "hidden-value"
+    assert b"hidden-value" not in pickle.dumps(key)
+    with pytest.raises(ValueError, match="directly"):
+        check_key(str(key), "Test")
 
 
 def _decode_jwt_parts(token: str):

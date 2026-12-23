@@ -2,10 +2,15 @@
 Every HTTP call is mocked -- no real Kling API calls are made."""
 
 import os
+import re
+import socket
 import subprocess
 from unittest.mock import patch, MagicMock
 
+import cv2
+import numpy as np
 import pytest
+import requests
 import torch
 
 import kling_nodes as kn
@@ -180,8 +185,41 @@ def test_raw_file_saver_extension_is_whitelisted(folders):
 def test_fast_video_saver_rejects_non_public_url(folders):
     with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
         with pytest.raises(ValueError, match="non-public"):
-            kn.KlingDirect_FastVideoSaver().save("https://localhost/v.mp4", "pre")
+            kn.KlingDirect_FastVideoSaver().save("https://cdn.klingai.com/v.mp4", "pre")
     assert os.listdir(folders["output"]) == []
+
+
+NETWORK_PATHS = ["//198.51.100.1/share/x.mp4", "\\\\198.51.100.1\\share\\x.mp4", "/\\198.51.100.1/share/x.mp4", "//?/UNC/198.51.100.1/share/x.mp4", "//./pipe/x"]
+
+
+@pytest.mark.parametrize("name", NETWORK_PATHS)
+def test_network_paths_are_rejected_before_they_are_opened(folders, client, name):
+    """A linked value skips the dropdown check; opening it would contact the host."""
+    with patch.object(kn.folder_paths, "get_annotated_filepath") as resolve:
+        for call in (lambda: kn.KlingDirect_VideoLoader().load_video(name), lambda: kn.KlingDirect_RawFileLoader().load(name),
+                     lambda: kn.KlingDirect_AssetUpload().upload(AUTH, "image", image_path=name),
+                     lambda: kn.KlingDirect_AssetUpload().upload(AUTH, "video", video_path=name)):
+            with pytest.raises(ValueError, match="input, output or temp"):
+                call()
+    assert not resolve.called
+
+
+@pytest.mark.parametrize("fmt", ["/../../../x.bat", ".bat", "", ".mp4/../../x"])
+def test_raw_file_saver_rejects_other_formats(folders, tmp_path, fmt):
+    src = folders["temp"] / "a.mp3"
+    src.write_bytes(b"audio")
+    with pytest.raises(ValueError, match="format"):
+        kn.KlingDirect_RawFileSaver().save(str(src), "pre", fmt)
+    assert os.listdir(folders["output"]) == []
+
+
+def test_savers_only_download_kling_results(folders):
+    with patch("socket.getaddrinfo") as lookup:
+        with pytest.raises(ValueError, match="refusing to download"):
+            kn.KlingDirect_FastVideoSaver().save("https://files.example/v.mp4", "pre")
+        with pytest.raises(ValueError, match="refusing to download"):
+            kn.KlingDirect_RawFileSaver().save("https://files.example/v.mp4", "pre", "auto")
+    assert not lookup.called and os.listdir(folders["output"]) == []
 
 
 def test_asset_upload_contains_paths(folders, tmp_path, client):
@@ -217,7 +255,7 @@ def test_advanced_lip_sync_measures_audio_in_temp_dir(folders, client, no_video_
     clip = {"waveform": torch.zeros((1, 1, 16000 * 3)), "sample_rate": 16000}
     with patch.object(kn, "download_to_output", return_value=(str(folders["temp"] / "a.mp3"), "a.mp3")) as dl, \
          patch.object(kn, "load_audio_to_tensor", return_value=clip), patch.object(kn.os, "remove"):
-        kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://a/x.mp3")
+        kn.KlingDirect_AdvancedLipSync().generate(AUTH, "https://v/x.mp4", "https://cdn.klingai.com/x.mp3")
     assert dl.call_args_list[0].kwargs["directory"] == str(folders["temp"])
 
 
@@ -348,9 +386,234 @@ def test_image_nodes_route_kling4_and_map_1k_to_2k(client):
 
 def test_new_model_values_are_appended_to_combos():
     t2v = kn.KlingDirect_TextToVideo.INPUT_TYPES()["required"]
-    assert t2v["model_name"][0][-2:] == ["kling-4.0", "kling-4.0-flash"]
+    assert t2v["model_name"][0][-3:] == ["kling-4.0", "kling-4.0-flash", "kling-4.5-preview"]
     assert t2v["model_name"][0][:5] == ["kling-v3", "kling-v2-5-turbo", "kling-v2-6", "kling-v2-master", "kling-v1-6"]
-    assert t2v["aspect_ratio"][0][-1] == "21:9" and t2v["duration"][0][-1] == "30"
+    assert t2v["aspect_ratio"][0][-1] == "21:9" and t2v["duration"][0][-1] == "45"
     assert kn.KlingDirect_VideoOmni.INPUT_TYPES()["required"]["model_name"][0][:2] == ["kling-video-o1", "kling-v3-omni"]
     assert kn.KlingDirect_ImageGen.INPUT_TYPES()["required"]["model_name"][0] == ["kling-v3", "kling-v2-1", "kling-4.0"]
     assert kn.KlingDirect_ImageOmni.INPUT_TYPES()["required"]["resolution"][0] == ["1k", "2k", "4k", "8k"]
+
+
+# --------------------------------------------------------------------------
+# Kling 4.5 Preview
+# --------------------------------------------------------------------------
+
+def test_kling45_requests():
+    c = _api()
+    c.kling4_text_to_video("kling-4.5-preview", "p", "480p", "4:3", "45")
+    assert _sent(c) == ("/text-to-video/kling-4.5-preview", {"prompt": "p", "settings": {"resolution": "480p", "aspect_ratio": "4:3", "duration": 45}})
+    c.kling4_image_to_video("kling-4.5-preview", "AAA", "go", "1080p", "5")
+    assert _sent(c) == ("/image-to-video/kling-4.5-preview", {
+        "contents": [{"type": "prompt", "text": "go"}, {"type": "first_frame", "url": "AAA"}],
+        "settings": {"resolution": "1080p", "duration": 5}})
+    c.kling4_image_to_video("kling-4.5-preview", "AAA", "", "1080p", "5", "BBB")
+    assert _sent(c)[1]["contents"] == [{"type": "first_frame", "url": "AAA"}, {"type": "last_frame", "url": "BBB"}]
+    c.draft_to_video("959")
+    assert _sent(c) == ("/draft-to-video/kling-4.5-preview", {"draft_id": "959", "settings": {"resolution": "1080p"}})
+
+
+@pytest.mark.parametrize("mode,resolution", [("std", "480p"), ("pro", "1080p"), ("4k", "1080p")])
+def test_kling45_nodes_map_mode_to_resolution(client, no_video_io, mode, resolution):
+    client.kling4_text_to_video.return_value = client.kling4_image_to_video.return_value = "t"
+    client.poll_task.return_value = VIDEO_RES
+    kn.KlingDirect_TextToVideo().generate(AUTH, "p", "", "kling-4.5-preview", "16:9", "45", mode, True, 0.5)
+    assert client.kling4_text_to_video.call_args[0] == ("kling-4.5-preview", "p", resolution, "16:9", "45")
+    kn.KlingDirect_ImageToVideo().generate(AUTH, IMG, "p", "", "kling-4.5-preview", "5", mode, True, 0.5)
+    assert client.kling4_image_to_video.call_args[0][3] == resolution
+    kn.KlingDirect_KeyframeVideo().generate(AUTH, IMG, IMG, "p", "", "kling-4.5-preview", "5", mode, 0.5)
+    args = client.kling4_image_to_video.call_args[0]
+    assert args[3] == resolution and args[5] is not None
+    client.text_to_video.assert_not_called()
+    client.image_to_video.assert_not_called()
+
+
+def test_draft_to_video_node(client, no_video_io):
+    client.get_task_status.return_value = {"data": {"task_result": {"videos": [{"id": "959"}]}}}
+    client.draft_to_video.return_value = "t2"
+    client.poll_task.return_value = VIDEO_RES
+    out = kn.KlingDirect_DraftToVideo().generate(AUTH, "t1")
+    assert client.get_task_status.call_args[0] == ("/tasks", "t1")
+    client.draft_to_video.assert_called_once_with("959")
+    assert client.poll_task.call_args[0] == ("/tasks", "t2")
+    assert len(out) == 5 and out[3:] == ("https://x/v.mp4", "t2")
+
+
+@pytest.mark.parametrize("data", [None, {"task_result": {"videos": []}}])
+def test_draft_to_video_node_without_a_video_id(client, data):
+    client.get_task_status.return_value = {"data": data}
+    with pytest.raises(ValueError, match="no video"):
+        kn.KlingDirect_DraftToVideo().generate(AUTH, "t1")
+    client.draft_to_video.assert_not_called()
+
+
+def test_kling45_is_not_offered_by_omni():
+    assert "kling-4.5-preview" not in kn.KlingDirect_VideoOmni.INPUT_TYPES()["required"]["model_name"][0]
+    c = _api()
+    with pytest.raises(ValueError, match="model"):
+        c.kling4_omni_video("kling-4.5-preview", [], "1080p", "16:9", 5)
+    c._create_task.assert_not_called()
+
+
+# --------------------------------------------------------------------------
+# Playlists and long videos
+# --------------------------------------------------------------------------
+
+def _write_video(path, frames, fps=30.0):
+    """Frames get brighter over time, so a frame's brightness tells its position in the clip."""
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (32, 32))
+    for i in range(frames):
+        writer.write(np.full((32, 32, 3), i * 255 // max(frames - 1, 1), np.uint8))
+    writer.release()
+
+
+ID3_TAG = b"ID3\x04\x00\x00\x00\x00\x00\x04" + bytes(4)
+PLAYLISTS = {
+    "hls": "#EXTM3U\n#EXT-X-TARGETDURATION:5\n#EXTINF:5,\n{}\n#EXT-X-ENDLIST\n",
+    "ffconcat": "ffconcat version 1.0\nfile '{}'\n",
+}
+MPD = """<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT3S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+<Period><AdaptationSet mimeType="video/mp4"><Representation id="0" bandwidth="1"><BaseURL>{}</BaseURL></Representation></AdaptationSet></Period></MPD>"""
+# all of these have a "G" or an MP4 atom name where a real media file has one
+PLAYLISTS.update({f"dash {start!r}": start + MPD for start in ("<!--G-->", "<!--free-->", "<?x free?>", "\n\n<?G ?>", "\ufeff<!--G-->", "<!--" + "G" * 300 + "-->")})
+
+
+@pytest.mark.parametrize("name", ["clip.txt", "clip.mp4", "clip.m3u8"])
+@pytest.mark.parametrize("prefix", [b"", ID3_TAG, ID3_TAG * 2, b"ID3\x04\x00\x10" + bytes(14)])
+@pytest.mark.parametrize("kind", list(PLAYLISTS))
+def test_playlists_are_never_opened(folders, tmp_path, kind, prefix, name):
+    """FFmpeg would open the file named in the playlist, outside ComfyUI's folders or on a network share."""
+    outside = tmp_path / "private.mp4"
+    _write_video(outside, 3)
+    (folders["input"] / name).write_bytes(prefix + PLAYLISTS[kind].format(outside.as_posix()).encode())
+    torchaudio = MagicMock()
+    with patch.object(kn.cv2, "VideoCapture") as capture, patch.dict("sys.modules", {"torchaudio": torchaudio}):
+        with pytest.raises(ValueError, match="not a supported"):
+            kn.KlingDirect_VideoLoader().load_video(name)
+        audio = kn.load_audio_to_tensor(str(folders["input"] / name))
+    assert not capture.called and not torchaudio.load.called
+    assert torch.all(audio["waveform"] == 0)
+
+
+def test_video_loader_opens_a_real_video(folders):
+    _write_video(folders["input"] / "a.mp4", 5)
+    video, path, _ = kn.KlingDirect_VideoLoader().load_video("a.mp4")
+    assert video.shape == (5, 32, 32, 3) and path == os.path.realpath(folders["input"] / "a.mp4")
+
+
+@pytest.mark.parametrize("head", [ID3_TAG + b"\xff\xfb\x90\x00", b"\xff\xf3\x90\x00", b"RIFF\x24\x00\x00\x00WAVE", b"fLaC\x00\x00", b"OggS\x00\x02",
+                                  b"\x00\x00\x00\x20ftypM4A ", b"\x1a\x45\xdf\xa3\x01",
+                                  (b"G" + bytes(187)) * 2, (bytes(4) + b"G" + bytes(187)) * 2, (b"G" + bytes(203)) * 2])
+def test_media_containers_are_accepted(tmp_path, head):
+    (tmp_path / "a.bin").write_bytes(head + bytes(32))
+    kn._check_media_file(str(tmp_path / "a.bin"))
+
+
+@pytest.mark.parametrize("reported,total,kept", [(-1.0, 700, 350), (0.0, 700, 350), (400.0, 700, 350), (610.0, 700, 350),
+                                                  (798.0, 400, 400), (608.0, 600, 600), (1897.0, 700, 350), (608.0, 601, 301)])
+def test_a_missing_or_wrong_frame_count_loses_nothing(tmp_path, reported, total, kept):
+    _write_video(tmp_path / "a.mp4", total)
+    real = kn.cv2.VideoCapture
+
+    class NoCount:
+        def __init__(self, path):
+            self.cap = real(path)
+
+        def get(self, prop):
+            return reported if prop == kn.cv2.CAP_PROP_FRAME_COUNT else self.cap.get(prop)
+
+        def __getattr__(self, name):
+            return getattr(self.cap, name)
+
+    with patch.object(kn.cv2, "VideoCapture", NoCount):
+        video = kn.load_video_to_tensor(str(tmp_path / "a.mp4"))
+    assert video.shape[0] == kept and video[-1].mean() > 0.95
+
+
+@pytest.mark.parametrize("total,kept", [(600, 600), (601, 301), (1080, 540), (1201, 401)])
+def test_long_videos_are_thinned_over_the_whole_clip(tmp_path, total, kept):
+    _write_video(tmp_path / "long.mp4", total)
+    video = kn.load_video_to_tensor(str(tmp_path / "long.mp4"))
+    assert video.shape[0] == kept and video.dtype == torch.float32
+    assert video[0].mean() < 0.05 and video[-1].mean() > 0.95
+
+
+# --------------------------------------------------------------------------
+# Proxy, retries, prompt length, draft ID
+# --------------------------------------------------------------------------
+
+def test_a_proxy_needs_no_local_dns(monkeypatch):
+    monkeypatch.setattr("requests.sessions.get_environ_proxies", lambda *a, **k: {"https": "http://proxy.example:3128"})
+    ok = MagicMock(status_code=200, headers={}, is_redirect=False)
+    with patch("socket.getaddrinfo", side_effect=socket.gaierror) as lookup, patch("requests.Session.get", return_value=ok):
+        assert kn._open_result("https://cdn.klingai.com/v.mp4") is ok
+    assert not lookup.called
+
+
+def test_raw_file_saver_retries_a_failed_download(folders):
+    error = requests.exceptions.ConnectionError("no route")
+    with patch.object(kn, "_download_to_file", side_effect=[error, error, None]) as dl, patch("time.sleep"):
+        (saved,) = kn.KlingDirect_RawFileSaver().save("https://cdn.klingai.com/a.png", "pre", "auto")
+    assert dl.call_count == 3 and saved.endswith(".png")
+    with patch.object(kn, "_download_to_file", side_effect=error) as dl, patch("time.sleep"), pytest.raises(requests.exceptions.ConnectionError):
+        kn.KlingDirect_RawFileSaver().save("https://cdn.klingai.com/a.png", "pre", "auto")
+    assert dl.call_count == 3
+
+
+def test_kling45_accepts_longer_prompts(client, no_video_io):
+    client.kling4_text_to_video.return_value = client.kling4_image_to_video.return_value = "t"
+    client.poll_task.return_value = VIDEO_RES
+
+    def t2v(model, length):
+        kn.KlingDirect_TextToVideo().generate(AUTH, "x" * length, "", model, "16:9", "5", "pro", True, 0.5)
+
+    def i2v(model, length):
+        kn.KlingDirect_ImageToVideo().generate(AUTH, IMG, "x" * length, "", model, "5", "pro", True, 0.5)
+
+    for run in (t2v, i2v):
+        run("kling-4.5-preview", 52000)
+        run("kling-4.0", 26000)
+        with pytest.raises(ValueError, match="52000"):
+            run("kling-4.5-preview", 52001)
+        with pytest.raises(ValueError, match="26000"):
+            run("kling-4.0", 26001)
+
+
+def test_draft_task_id_can_be_typed():
+    kind, options = kn.KlingDirect_DraftToVideo.INPUT_TYPES()["required"]["task_id"]
+    assert kind == "STRING" and not options.get("forceInput")
+
+
+def test_keyframe_video_offers_every_duration(client, no_video_io):
+    durations, options = kn.KlingDirect_KeyframeVideo.INPUT_TYPES()["required"]["duration"]
+    i2v = kn.KlingDirect_ImageToVideo.INPUT_TYPES()["required"]["duration"]
+    assert (durations, options) == i2v and options["default"] == "5" and {"5", "10", "45"} <= set(durations)
+    client.kling4_image_to_video.return_value = "t"
+    client.poll_task.return_value = VIDEO_RES
+    kn.KlingDirect_KeyframeVideo().generate(AUTH, IMG, IMG, "x" * 52000, "", "kling-4.5-preview", "45", "pro", 0.5)
+    assert client.kling4_image_to_video.call_args.args[4] == "45"
+
+
+@pytest.mark.parametrize("fps", [float("inf"), float("-inf"), float("nan")])
+def test_video_to_file_rejects_a_non_finite_fps(folders, fps):
+    with patch.object(kn.cv2, "VideoWriter") as writer, pytest.raises(ValueError, match="finite"):
+        kn.KlingDirect_VideoToFile().write(torch.zeros((1, 64, 64, 3)), fps, "pre", "mp4v")
+    assert not writer.called and os.listdir(folders["output"]) == []
+
+
+@pytest.mark.parametrize("max_bytes,name,mime", [(8 * 1024 * 1024, "upload.png", "image/png"), (60000, "upload.jpg", "image/jpeg")])
+def test_upload_labels_the_jpeg_fallback(max_bytes, name, mime):
+    c = KlingClient("ak", "sk", api_key="K")
+    ok = MagicMock(status_code=200)
+    ok.json.return_value = {"code": 0, "data": {"id": "m"}}
+    with patch.object(c._session, "post", return_value=ok) as post:
+        c.upload_asset(b64_data=kn.tensor_to_base64_string(IMG, max_bytes=max_bytes), asset_type="image")
+    sent = dict(post.call_args.kwargs["files"])["file"]
+    assert (sent[0], sent[2]) == (name, mime)
+
+
+def test_requirements_match_pyproject():
+    root = os.path.dirname(os.path.abspath(kn.__file__))
+    with open(os.path.join(root, "pyproject.toml"), encoding="utf-8") as f:
+        block = re.search(r"dependencies = \[(.*?)\]", f.read(), re.S).group(1)
+    with open(os.path.join(root, "requirements.txt"), encoding="utf-8") as f:
+        assert f.read().split() == re.findall(r'"(.+?)"', block)

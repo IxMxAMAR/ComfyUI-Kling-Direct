@@ -1,8 +1,8 @@
 # ComfyUI-Kling-Direct
 
-Full-featured ComfyUI custom-node pack for [Kling AI](https://app.klingai.com/global/)'s direct API. Video generation (text-to-video, image-to-video, Kling 4.0 and 4.0 Flash, Kling 3.0 Turbo, lip-sync, advanced face-aware lip-sync, motion control, avatar, video extend, omni-video, multi-image-to-video, effects), image generation (text-to-image incl. Kling Image 4.0, image-omni, reference-to-image, image extend, virtual try-on, subject angles, recognize, upscale), elements, and audio (TTS, text-to-audio, voice cloning, video-to-audio).
+Full-featured ComfyUI custom-node pack for [Kling AI](https://app.klingai.com/global/)'s direct API. Video generation (text-to-video, image-to-video, Kling 4.5 Preview, Kling 4.0 and 4.0 Flash, Kling 3.0 Turbo, lip-sync, advanced face-aware lip-sync, motion control, avatar, video extend, omni-video, multi-image-to-video, effects), image generation (text-to-image incl. Kling Image 4.0, image-omni, reference-to-image, image extend, virtual try-on, subject angles, recognize, upscale), elements, and audio (TTS, text-to-audio, voice cloning, video-to-audio).
 
-47 nodes. 210 tests. Direct API — no third-party middleware.
+48 nodes. Direct API — no third-party middleware.
 
 ## Install
 
@@ -12,9 +12,10 @@ Manual:
 ```
 cd ComfyUI/custom_nodes
 git clone https://github.com/IxMxAMAR/ComfyUI-Kling-Direct
+pip install -r ComfyUI-Kling-Direct/requirements.txt
 ```
 
-The pack uses only stdlib + `requests` / `Pillow` / `numpy` / `torch` / `opencv-python` (already in ComfyUI).
+The pack needs `requests` and `opencv-python` (see `requirements.txt`). ComfyUI itself does not install `opencv-python`; everything else the pack uses comes with ComfyUI.
 
 ## Authentication
 
@@ -22,7 +23,7 @@ The pack uses only stdlib + `requests` / `Pillow` / `numpy` / `torch` / `opencv-
 2. Drop in the **Kling AI Authentication** node, paste the keys (they're masked). Or set the env vars `KLING_ACCESS_KEY` / `KLING_SECRET_KEY` (or `KLING_API_KEY`) and leave the fields blank.
 3. Wire the `auth` output into every other Kling node.
 
-When an API key is set it is used instead of the access/secret key pair. **Kling 3.0 Turbo, Kling 4.0 and Kling Image 4.0 require an API key.**
+When an API key is set it is used instead of the access/secret key pair. **Kling 3.0 Turbo, Kling 4.0, Kling 4.5 Preview and Kling Image 4.0 require an API key.**
 
 The Authentication node only passes on what you type into it. Blank fields are filled from the environment variables when a request is sent to Kling.
 
@@ -38,10 +39,11 @@ Optional **Kling Region Selector** node sits between Auth and the rest of the wo
 ## Nodes
 
 ### Video
-- **Text to Video** — Kling 4.0 / 4.0 Flash (API key, durations up to 30 s / 20 s, 21:9) and Kling v3 / v2.5-turbo / v2.6 / v2-master / v1.6 with aspect ratio, duration, mode (pro/std/4k), sound, cfg_scale, optional camera control, and multi-shot storyboards (`shot_list`, or `shot_type = intelligence`).
-- **Image to Video** — image-driven generation (incl. Kling 4.0 / 4.0 Flash), optional `image_tail` for end frame, camera control, multi-shot `shot_list`.
-- **Keyframe Video (Start+End)** *(v2.1 new)* — convenience wrapper for image-to-video that takes a start AND end image.
+- **Text to Video** — Kling 4.5 Preview (API key, up to 45 s, `std` = 480p draft, `pro` / `4k` = 1080p), Kling 4.0 / 4.0 Flash (API key, durations up to 30 s / 20 s, 21:9) and Kling v3 / v2.5-turbo / v2.6 / v2-master / v1.6 with aspect ratio, duration, mode (pro/std/4k), sound, cfg_scale, optional camera control, and multi-shot storyboards (`shot_list`, or `shot_type = intelligence`).
+- **Image to Video** — image-driven generation (incl. Kling 4.0 / 4.0 Flash / 4.5 Preview), optional `image_tail` for end frame, camera control, multi-shot `shot_list`.
+- **Keyframe Video (Start+End)** *(v2.1 new)* — convenience wrapper for image-to-video that takes a start AND end image, 3-45 s depending on the model.
 - **Kling 3.0 Turbo Text to Video / Image to Video** *(v2.2 new, API key required)* — 720p / 1080p, 3-15 s.
+- **Draft to Video** *(API key required)* — turn a Kling 4.5 Preview draft (`std`) into a 1080p video from its `task_id`, within 14 days. Paste the `task_id` of the draft you reviewed, and mute or remove the Text / Image to Video node: it makes and bills a new draft on every queue.
 - **Video Omni** — Kling Omni models (incl. Kling 4.0 / 4.0 Flash) with multi-image / video references via `@image1`, `@video1` prompt syntax, elements (`element_ids`), `sound`, multi-shot, and 4k.
 - **Multi-Image to Video** *(v2.2 new)* — up to 4 subject reference images (kling-v1-6).
 - **Video Extend** — append N more seconds to a previous Kling video by `video_id` (kling-v1 / v1-5 / v1-6 videos only).
@@ -122,7 +124,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 
 - API keys are masked in the Auth node and never logged.
 - v2.1 ensures the signed JWT never appears in tracebacks even when the network errors out — safe to share your ComfyUI console log when reporting a bug.
-- Requests (and your key) only go to the official Kling gateways. The pack only downloads from public https URLs, and those downloads contact Kling's result hosts for generated media.
+- Requests (and your key) only go to the official Kling gateways. The pack only downloads result files, over https, from Kling's own domains or hosts the Kling API returned.
 - Local files are read and written only inside ComfyUI's input, output and temp folders.
 
 ## Tests
@@ -131,7 +133,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) for full details.
 python -m pytest tests/
 ```
 
-All 210 tests pass in about 15 seconds. Every HTTP method is mocked — **no real Kling API calls are made**.
+Every HTTP method is mocked — **no real Kling API calls are made**.
 
 ## License
 
